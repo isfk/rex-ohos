@@ -23,6 +23,43 @@
 
 输入走另一条路：`hdc shell uinput -T ...` 把触摸事件注入模拟器。
 
+## 给 agent 用：命令式子命令
+
+镜像模式是给人看的。agent 更适合"一条命令进去、一条结果出来"——不用盯着画面猜坐标，而是按**控件**定位：
+
+```bash
+rex-ohos shot                      # 截一张图，打印绝对路径
+rex-ohos ui                        # 打印控件树（含中心坐标）
+rex-ohos ui -all                   # 连无 id 无文本的节点也列出来
+rex-ohos ui -json                  # 原始 JSON，交给程序处理
+rex-ohos click --id home.measure   # 按控件 id 点
+rex-ohos click --text 测量          # 按文本点（包含匹配）
+rex-ohos click 628 1500            # 按坐标点
+rex-ohos click --text 开启 --long   # 长按
+rex-ohos text "hello 你好"          # 输入文字
+```
+
+`ui` 的输出长这样，右边的 `@x,y` 就是可直接点的中心：
+
+```
+Tabs #main.tabs  @628,1448  [0,137][1256,2760]  [焦点]
+    Button "开启"  @1038,929  [933,859][1144,999]  [可点]
+  Text #home.measure.label "线格式 / 桥接 / SQLite"  @261,1849
+      Button "测量"  @1038,2056  [933,1986][1144,2126]  [可点]
+```
+
+底层用的是设备自带的 `snapshot_display` 和 `uitest dumpLayout`，所以**控件坐标是系统给的，不是靠图像识别猜的**。
+
+连起来就是一个完整的 UI 验证闭环：
+
+```bash
+rex-ohos click --text 开启
+rex-ohos shot -o /tmp/before.jpeg
+rex-ohos click --id home.measure
+rex-ohos shot -o /tmp/after.jpeg
+rex-ohos ui | grep 测量        # 核对结果文字
+```
+
 ## 用法
 
 ```bash
@@ -213,3 +250,4 @@ rex run --split=below --ratio 55 -- ./rex-ohos
 | `input.go` | SGR 鼠标 / 按键 / 文字序列解析 |
 | `device.go` | hdc + uinput 输入注入（含拖动合并） |
 | `selftest.go` | `testkitty` 自检与 PNG 落盘 |
+| `ui.go` | 命令式子命令：截图 / 控件树 / 按控件点击 / 输入文字 |

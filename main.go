@@ -32,6 +32,14 @@ func main() {
 			os.Exit(cmdDoctor())
 		case "testkitty":
 			os.Exit(cmdTestKitty(os.Args[2:]))
+		case "shot":
+			os.Exit(cmdShot(os.Args[2:]))
+		case "ui":
+			os.Exit(cmdUI(os.Args[2:]))
+		case "click":
+			os.Exit(cmdClick(os.Args[2:]))
+		case "text":
+			os.Exit(cmdText(os.Args[2:]))
 		case "version", "-v", "--version":
 			fmt.Printf("rex-ohos %s\n", version)
 			return
@@ -74,7 +82,18 @@ func cmdMirror(args []string) int {
 	fs.IntVar(&o.scrollStep, "scroll-step", defaultScrollStep,
 		"滚轮每格滚动 = 屏高/该值。值越大滚得越少；默认 32")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "用法：rex-ohos [flags]\n      rex-ohos up -- <实例名>\n      rex-ohos doctor\n\n")
+		fmt.Fprintf(os.Stderr, `用法：
+  rex-ohos [flags]              镜像模式（在 Rex 窗格里显示并操作模拟器）
+  rex-ohos shot [-o 文件]       截一张图，打印路径
+  rex-ohos ui [-all|-json]      打印控件树（含中心坐标）
+  rex-ohos click --id <控件>    按控件 id 点击
+  rex-ohos click --text <文本>  按文本点击
+  rex-ohos click <x> <y>        按坐标点击
+  rex-ohos text <文字>          输入文字（ASCII 和中文都行）
+  rex-ohos up [实例名]          无窗口启动模拟器并导出画面
+  rex-ohos doctor               环境自检
+
+`)
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(args)
