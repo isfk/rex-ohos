@@ -37,6 +37,10 @@ rex-ohos click --text 测量          # 按文本点（包含匹配）
 rex-ohos click 628 1500            # 按坐标点
 rex-ohos click --text 开启 --long   # 长按
 rex-ohos text "hello 你好"          # 输入文字
+rex-ohos swipe up                  # 滑动：up/down/left/right（-d 距离）
+rex-ohos key back                  # 按键：back/home/power/enter/up/down…
+rex-ohos launch com.ktkt.hmos.jys  # 按包名拉起应用
+rex-ohos wait --text 测量完成        # 等界面出现某控件（--gone 等它消失）
 ```
 
 `ui` 的输出长这样，右边的 `@x,y` 就是可直接点的中心：
@@ -50,14 +54,25 @@ Tabs #main.tabs  @628,1448  [0,137][1256,2760]  [焦点]
 
 底层用的是设备自带的 `snapshot_display` 和 `uitest dumpLayout`，所以**控件坐标是系统给的，不是靠图像识别猜的**。
 
-连起来就是一个完整的 UI 验证闭环：
+`wait` 是脚本能跑稳的关键——没有它，agent 只能 `sleep` 一个拍脑袋的秒数：
+
+```
+$ rex-ohos wait --text 水平仪 --timeout 8s
+✅ 0.7s 达成：Text "水平仪"
+
+$ rex-ohos wait --text 不存在的文字 --timeout 3s
+❌ 超时 3s，仍未等到控件出现（text="不存在的文字"）   ← exit 1
+```
+
+连起来就是完整的 UI 验证闭环：
 
 ```bash
-rex-ohos click --text 开启
+rex-ohos launch com.ktkt.hmos.jys
+rex-ohos wait --text 水平仪
 rex-ohos shot -o /tmp/before.jpeg
-rex-ohos click --id home.measure
+rex-ohos click --text 开启
+rex-ohos wait --text 相机已开 --timeout 5s
 rex-ohos shot -o /tmp/after.jpeg
-rex-ohos ui | grep 测量        # 核对结果文字
 ```
 
 ## 用法
@@ -251,3 +266,4 @@ rex run --split=below --ratio 55 -- ./rex-ohos
 | `device.go` | hdc + uinput 输入注入（含拖动合并） |
 | `selftest.go` | `testkitty` 自检与 PNG 落盘 |
 | `ui.go` | 命令式子命令：截图 / 控件树 / 按控件点击 / 输入文字 |
+| `action.go` | 脚本化动作：滑动 / 按键 / 拉起应用 / 等待界面 |

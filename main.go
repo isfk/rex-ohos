@@ -40,6 +40,14 @@ func main() {
 			os.Exit(cmdClick(os.Args[2:]))
 		case "text":
 			os.Exit(cmdText(os.Args[2:]))
+		case "swipe":
+			os.Exit(cmdSwipe(os.Args[2:]))
+		case "key":
+			os.Exit(cmdKey(os.Args[2:]))
+		case "launch":
+			os.Exit(cmdLaunch(os.Args[2:]))
+		case "wait":
+			os.Exit(cmdWait(os.Args[2:]))
 		case "version", "-v", "--version":
 			fmt.Printf("rex-ohos %s\n", version)
 			return
@@ -90,6 +98,10 @@ func cmdMirror(args []string) int {
   rex-ohos click --text <文本>  按文本点击
   rex-ohos click <x> <y>        按坐标点击
   rex-ohos text <文字>          输入文字（ASCII 和中文都行）
+  rex-ohos swipe <方向>         滑动：up/down/left/right（-d 距离）
+  rex-ohos key <名称>           按键：back/home/power/enter/up/down…
+  rex-ohos launch <包名>        按包名拉起应用
+  rex-ohos wait --text <文本>   等界面出现某控件（--gone 等它消失）
   rex-ohos up [实例名]          无窗口启动模拟器并导出画面
   rex-ohos doctor               环境自检
 
