@@ -54,8 +54,6 @@ type Device struct {
 	Port    int
 	RealW   int
 	RealH   int
-	StreamW int
-	StreamH int
 	HDCPath string
 	Log     io.Writer // 调试输出；nil 表示不打
 	DryRun  bool
@@ -173,28 +171,21 @@ func (d *Device) send(cmdline string) {
 	}
 }
 
-// StreamToReal 把流分辨率坐标换算成真机坐标。
-func (d *Device) StreamToReal(x, y int) (int, int) {
-	if d.RealW == 0 || d.StreamW == 0 {
-		return x, y
-	}
-	rx := x * d.RealW / d.StreamW
-	ry := y * d.RealH / d.StreamH
-	return rx, ry
-}
+// 这里的坐标全部是**设备坐标**：流分辨率 → 真机分辨率的换算由 mirror
+// 用不可变快照统一完成，Device 不再持有可变的 StreamW/StreamH。
+// 早先两边各存一份比例，事件可能用旧几何做命中、用新比例换算，坐标就飘了。
 
 // TouchDown 按下。
-func (d *Device) TouchDown(x, y int) {
-	d.lastX, d.lastY = d.StreamToReal(x, y)
-	d.send(fmt.Sprintf("uinput -T -d %d %d", d.lastX, d.lastY))
+func (d *Device) TouchDown(rx, ry int) {
+	d.setLast(rx, ry)
+	d.send(fmt.Sprintf("uinput -T -d %d %d", rx, ry))
 }
 
 // TouchMove 拖动到新位置。
 //
 // 只记"最新目标"，由后台协程逐个消化：同一时刻最多只有一个 hdc -m 在飞，
 // 中间位置直接丢掉（移动端也是这样合并触摸事件的）。
-func (d *Device) TouchMove(x, y int) {
-	rx, ry := d.StreamToReal(x, y)
+func (d *Device) TouchMove(rx, ry int) {
 	d.moveMu.Lock()
 	d.pendingX, d.pendingY = rx, ry
 	d.hasPending = true
@@ -267,22 +258,26 @@ func (d *Device) waitMoves() {
 	}
 }
 
-// TouchUp 抬起（入参是流坐标，内部换算成设备坐标）。
-func (d *Device) TouchUp(x, y int) {
-	rx, ry := d.StreamToReal(x, y)
-	d.TouchUpRaw(rx, ry)
-}
-
-// TouchUpRaw 用**设备坐标**抬手。
-//
-// 退出时的兜底抬手拿的是已经换算过的 lastX/lastY，必须走这个入口，
-// 否则会被 StreamToReal 再乘一次比例，抬手位置就偏了。
-func (d *Device) TouchUpRaw(rx, ry int) {
+// TouchUp 抬起（设备坐标）。
+func (d *Device) TouchUp(rx, ry int) {
 	d.waitMoves()
 	d.send(fmt.Sprintf("uinput -T -u %d %d", rx, ry))
+	d.setLast(rx, ry)
+}
+
+// setLast 统一在 moveMu 下写 lastX/lastY。
+// 之前 TouchDown/TouchUp 在锁外写，moveLoop 在 moveMu 里读写，是数据竞争。
+func (d *Device) setLast(rx, ry int) {
 	d.moveMu.Lock()
 	d.lastX, d.lastY = rx, ry
 	d.moveMu.Unlock()
+}
+
+// LastTouch 返回最后一次确认的设备坐标。
+func (d *Device) LastTouch() (int, int) {
+	d.moveMu.Lock()
+	defer d.moveMu.Unlock()
+	return d.lastX, d.lastY
 }
 
 const (
@@ -298,11 +293,7 @@ const (
 //
 // 早先是"一格滚轮 = 一次完整滑动"，一次滑动要发 d/m/u 三条 hdc（约 450ms）。
 // 滚轮转两下就排两个滑动，松手后画面还在滚，而且每格距离还是 1/6 屏高，太远。
-func (d *Device) Scroll(x, y, dyStream int) {
-	rx, ry := d.StreamToReal(x, y)
-	_, ry2 := d.StreamToReal(x, y+dyStream)
-	dy := ry2 - ry
-
+func (d *Device) Scroll(rx, ry, dy int) {
 	d.scrollMu.Lock()
 	d.scrollX, d.scrollY = rx, ry
 	d.pendingScroll += dy
@@ -362,9 +353,7 @@ func (d *Device) swipeOnce(x, y, dy int) {
 	total = min(total, maxDragTotalMS)
 
 	d.send(fmt.Sprintf("uinput -T -g %d %d %d %d %d %d", x, y, x, y+dy, minPressMS, total))
-	d.moveMu.Lock()
-	d.lastX, d.lastY = x, y+dy
-	d.moveMu.Unlock()
+	d.setLast(x, y+dy)
 }
 
 // Key 按下并释放一个按键。

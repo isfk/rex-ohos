@@ -115,34 +115,40 @@ func TestGestureRecoversFromMissedUp(t *testing.T) {
 	}
 }
 
-// TestToStreamClampsOutOfBounds 手势进行中越界要夹到边缘。
+// TestToDeviceClampsOutOfBounds 手势进行中越界要夹到边缘。
 //
 // 这是为了让 down/move/up 严格配对：拖出图像后再松手，如果 up 被当成
 // 越界丢掉，模拟器那边的手指就永远按着了。
-func TestToStreamClampsOutOfBounds(t *testing.T) {
-	m := &mirror{
+func TestToDeviceClampsOutOfBounds(t *testing.T) {
+	m := &mirror{}
+	// 图像在窗格里的显示区域是 x∈[100,300) y∈[50,450)，源流 900×1978，
+	// 设备 1256×2760。换算全程只用这一份快照。
+	m.imap.Store(&inputMap{
 		pixelMouse: true,
 		imgOffX:    100,
 		imgOffY:    50,
-		imgW:       200,
-		imgH:       400,
+		dispW:      200,
+		dispH:      400,
 		srcW:       900,
 		srcH:       1978,
-		img:        newImage(200, 400),
+		realW:      1256,
+		realH:      2760,
+	})
+
+	// 左侧越界：夹到 px=0，于是流坐标与设备坐标都归零
+	rx, _, ok := m.toDevice(10, 100, true)
+	if !ok || rx != 0 {
+		t.Fatalf("左侧越界夹边失败：rx=%d ok=%v", rx, ok)
 	}
 
-	// 图像左边界之外：夹到 px=0
-	x, y, ok := m.toStreamAt(10, 100, true)
-	if !ok || x != 0 || y < 0 {
-		t.Fatalf("左侧越界夹边失败：(%d,%d) ok=%v", x, y, ok)
+	// 右侧越界：夹到最右像素，设备坐标应接近屏宽但不超过
+	rx, _, ok = m.toDevice(9999, 100, true)
+	if !ok || rx <= 0 || rx >= 1256 {
+		t.Fatalf("右侧越界夹边失败：rx=%d ok=%v（应在 0..1256 之间）", rx, ok)
 	}
-	// 图像右边界之外：夹到 px=imgW-1
-	x, _, ok = m.toStreamAt(9999, 100, true)
-	if !ok || x != (m.imgW-1)*m.srcW/m.imgW {
-		t.Fatalf("右侧越界夹边失败：x=%d ok=%v", x, ok)
-	}
+
 	// 不夹边时必须老老实实返回 false
-	if _, _, ok := m.toStreamAt(10, 100, false); ok {
+	if _, _, ok := m.toDevice(10, 100, false); ok {
 		t.Fatal("不夹边时应判越界")
 	}
 }

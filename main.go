@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -72,6 +73,7 @@ type options struct {
 	stats      bool
 	dragSpeed  int
 	scrollStep int
+	hidpi      int
 }
 
 func cmdMirror(args []string) int {
@@ -89,6 +91,8 @@ func cmdMirror(args []string) int {
 	fs.BoolVar(&o.stats, "stats", false, "每 2 秒打一次帧率与分段耗时")
 	fs.IntVar(&o.dragSpeed, "drag-speed", defaultDragSpeed,
 		"拖动时允许的最大手指速度（设备像素/秒）。过高会惯性滑过头；默认 500")
+	fs.IntVar(&o.hidpi, "hidpi", 1,
+		"超采样倍数：图像按 N 倍像素绘制，由终端缩小。2 更清晰但翻倍开销")
 	fs.IntVar(&o.scrollStep, "scroll-step", defaultScrollStep,
 		"滚轮每格滚动 = 屏高/该值。值越大滚得越少；默认 32")
 	fs.Usage = func() {
@@ -174,8 +178,6 @@ func cmdMirror(args []string) int {
 			if o.dragSpeed > 0 {
 				dev.DragSpeed = o.dragSpeed
 			}
-			// 流分辨率必须同步给 Device，否则坐标不会换算成真机分辨率
-			dev.StreamW, dev.StreamH = int(hdr.Width), int(hdr.Height)
 		}
 	}
 
@@ -209,6 +211,7 @@ func cmdMirror(args []string) int {
 		cw:         cw,
 		ch:         ch,
 		pixelMouse: pixelMouse,
+		hidpi:      max(1, min(o.hidpi, 4)),
 	}
 
 	// 调试日志一律写文件：写终端会推动光标、把画面顶上去，点击坐标就跟着偏。
@@ -230,6 +233,10 @@ func cmdMirror(args []string) int {
 	m.rexWatch = rexOK
 	m.logf("rex-ohos 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v，输入通道 %v\n",
 		port, m.srcW, m.srcH, cw, ch, cellSrc, pixelMouse, m.dev != nil)
+
+	// 文字/按键发送队列：单 worker 保序
+	m.textCh = make(chan textItem, 64)
+	go m.textWorker()
 
 	// 退出信号
 	sigc := make(chan os.Signal, 1)
@@ -259,7 +266,35 @@ func cmdMirror(args []string) int {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		return 1
 	}
+	m.drainText(2 * time.Second)
 	return 0
+}
+
+// textItem 是文字发送队列里的一项：要么是一批文字，要么是一个按键。
+// 两者共用一条 FIFO，顺序才有保证。
+type textItem struct {
+	text string
+	key  int
+}
+
+// inputMap 是一次 resize 产出的**不可变**几何快照。
+//
+// 渲染线程算好之后整块发布，输入线程每次事件只加载一次、用完即弃。
+// 这样不会出现"用旧几何做命中测试、却用新几何换算坐标"的撕裂——窗格
+// 缩放、格子尺寸被 watcher 校正时，这种撕裂是会真实发生的。
+type inputMap struct {
+	pixelMouse bool
+	acol, arow int
+	imgCols    int
+	imgRows    int
+	imgOffX    int
+	imgOffY    int
+	dispW      int
+	dispH      int
+	srcW       int
+	srcH       int
+	realW      int
+	realH      int
 }
 
 // mirror 是主循环。
@@ -280,17 +315,23 @@ type mirror struct {
 	arow       int
 	termCols   int
 	termRows   int
-	cw         int    // 单格像素宽（真实设备像素，不是"点"）
-	ch         int    // 单格像素高
-	pixelMouse bool   // 鼠标事件带的是像素坐标还是格子坐标
-	pressed    bool   // 当前是否按着（按下了就必须记得抬起）
-	snap       []byte // 复用：防撕裂的帧快照
+	cw         int                      // 单格像素宽（真实设备像素，不是"点"）
+	ch         int                      // 单格像素高
+	pixelMouse bool                     // 鼠标事件带的是像素坐标还是格子坐标
+	hidpi      int                      // 超采样倍数：绘制用 N 倍像素，占位仍是 ncols×nrows 格
+	pressed    atomicBool               // 当前是否按着（主循环和输入线程都会碰）
+	imap       atomic.Pointer[inputMap] // 发布给输入线程的不可变几何
+	snap       []byte                   // 复用：防撕裂的帧快照
 
 	// 打字要攒一下再发：每个字符单独跑一次 hdc 要 80ms，攒成一句只花一次。
+	// 所有文字批次和按键都投进同一个 channel 由单个 worker 顺序发送，
+	// 否则 Enter 可能抢在自己前面的文字之前发出去。
 	textMu    sync.Mutex
 	textBuf   strings.Builder
 	textTimer *time.Timer
-	imgOffX   int // 图像左上角在窗格内的像素偏移
+	textGen   int           // 每来一个字符 +1，用来识别过期的定时回调
+	textCh    chan textItem // 交给 textWorker 顺序发送
+	imgOffX   int           // 图像左上角在窗格内的像素偏移
 	imgOffY   int
 	imgW      int // 图像像素尺寸
 	imgH      int
@@ -366,9 +407,6 @@ func (m *mirror) run() error {
 
 		if int(hdr.Width) != m.srcW || int(hdr.Height) != m.srcH {
 			m.srcW, m.srcH = int(hdr.Width), int(hdr.Height)
-			if m.dev != nil {
-				m.dev.StreamW, m.dev.StreamH = m.srcW, m.srcH
-			}
 			m.resize()
 		}
 
@@ -433,11 +471,11 @@ func (m *mirror) run() error {
 
 // releaseTouch 退出前把还按着的手指抬起来，免得模拟器一直停在按下状态。
 func (m *mirror) releaseTouch() {
-	if m.dev != nil && m.pressed {
-		m.pressed = false
-		// lastX/lastY 已经是设备坐标，不能再走会换算一次的那个入口
-		m.dev.TouchUpRaw(m.dev.lastX, m.dev.lastY)
+	if m.dev == nil || !m.pressed.Swap(false) {
+		return
 	}
+	rx, ry := m.dev.LastTouch()
+	m.dev.TouchUp(rx, ry)
 }
 
 // watchCellSize 定期回问 Rex 真实的格子像素尺寸。
@@ -539,15 +577,37 @@ func (m *mirror) resize() {
 	m.arow = (m.termRows-nrows)/2 + 1
 
 	// 图像的像素尺寸正好是这些格子覆盖的像素，避免终端再做一次缩放
+	// imgW/imgH 是图像在终端像素空间里的**显示尺寸**，命中测试用它；
+	// 绘制缓冲可以按 hidpi 放大，交给终端缩小，等效于超采样抗锯齿。
 	w, h := ncols*cw, nrows*ch
 	m.imgW, m.imgH = w, h
 	m.imgOffX = (m.termCols - ncols) / 2 * cw
 	m.imgOffY = (m.termRows - nrows) / 2 * ch
-	if m.img == nil || m.img.W != w || m.img.H != h {
-		m.img = newImage(w, h)
+	bufW, bufH := w*m.hidpi, h*m.hidpi
+	if m.img == nil || m.img.W != bufW || m.img.H != bufH {
+		m.img = newImage(bufW, bufH)
 	}
-	m.logf("[geom] 窗格 %dx%d 格，图 %dx%d 像素 = %dx%d 格，锚点 (%d,%d) 偏移 (%d,%d)，源 %dx%d\n",
-		m.termCols, m.termRows, w, h, ncols, nrows, m.acol, m.arow, m.imgOffX, m.imgOffY, m.srcW, m.srcH)
+	m.logf("[geom] 窗格 %dx%d 格，显示 %dx%d 像素 / 绘制缓冲 %dx%d（超采样 %d×）= %dx%d 格，锚点 (%d,%d) 偏移 (%d,%d)，源 %dx%d\n",
+		m.termCols, m.termRows, w, h, bufW, bufH, m.hidpi, ncols, nrows, m.acol, m.arow, m.imgOffX, m.imgOffY, m.srcW, m.srcH)
+
+	// 几何算完再整块发布给输入线程，避免它读到算了一半的字段
+	im := &inputMap{
+		pixelMouse: m.pixelMouse,
+		acol:       m.acol,
+		arow:       m.arow,
+		imgCols:    m.imgCols,
+		imgRows:    m.imgRows,
+		imgOffX:    m.imgOffX,
+		imgOffY:    m.imgOffY,
+		dispW:      w,
+		dispH:      h,
+		srcW:       m.srcW,
+		srcH:       m.srcH,
+	}
+	if m.dev != nil {
+		im.realW, im.realH = m.dev.RealW, m.dev.RealH
+	}
+	m.imap.Store(im)
 }
 
 // readInput 读 stdin，把鼠标键盘事件转成设备操作。
@@ -579,32 +639,42 @@ func (m *mirror) handle(ev Event) {
 		m.queueText(ev.Text)
 		return
 	case EvKey:
-		m.flushText() // 打字和按键不能乱序
 		if ev.Code == keyEscape {
 			// Esc 不直接退出，避免误触
 			return
 		}
 		if m.dev != nil {
-			m.dev.Key(ev.Code)
+			m.sendKey(ev.Code) // 内部先冲文字批，再排按键
 		}
 		return
 	}
 	if m.dev == nil {
 		return
 	}
-	x, y, ok := m.toStream(ev.Col, ev.Row)
+	x, y, ok := m.toDevice(ev.Col, ev.Row, false)
 	if !ok {
 		// 手势进行中越界不能直接丢事件：拖出图像再松手的话，up 会被丢弃，
 		// 模拟器那边的手指就永远按着不放了。夹到图像边缘继续走完手势。
-		if !m.pressed {
+		if !m.pressed.Load() {
 			return
 		}
-		x, y, _ = m.toStreamAt(ev.Col, ev.Row, true)
+		x, y, _ = m.toDevice(ev.Col, ev.Row, true)
 	}
 	if ev.Kind == EvWheel {
-		// 一格滚轮滚动 1/16 屏高。累积合并由 Device.Scroll 负责，
-		// 这里只负责把"几格"折算成像素。
-		dy := m.srcH / max(1, m.opts.scrollStep)
+		if m.pressed.Load() {
+			// 手指还按着时插一个滚动，会让滚轮的 -g 和拖动的手势打架
+			return
+		}
+		// 一格滚轮 = 屏高/scrollStep。尺寸取自几何快照，不读渲染线程的字段。
+		im := m.imap.Load()
+		if im == nil {
+			return
+		}
+		dyStream := im.srcH / max(1, m.opts.scrollStep)
+		dy := dyStream
+		if im.realH > 0 && im.srcH > 0 {
+			dy = dyStream * im.realH / im.srcH
+		}
 		if ev.Amount < 0 {
 			dy = -dy
 		}
@@ -614,60 +684,30 @@ func (m *mirror) handle(ev Event) {
 	m.applyGesture(m.dev, ev, x, y)
 }
 
-// queueText 累积文字，停顿 40ms 后一次性发给模拟器。
-func (m *mirror) queueText(s string) {
-	if m.dev == nil {
-		return
-	}
-	m.textMu.Lock()
-	defer m.textMu.Unlock()
-	m.textBuf.WriteString(s)
-	if m.textTimer == nil {
-		m.textTimer = time.AfterFunc(40*time.Millisecond, m.flushText)
-	} else {
-		m.textTimer.Reset(40 * time.Millisecond)
-	}
-}
-
-// flushText 把攒下的文字发出去。按键之前必须先冲一次，保证顺序正确。
-func (m *mirror) flushText() {
-	m.textMu.Lock()
-	s := m.textBuf.String()
-	m.textBuf.Reset()
-	m.textTimer = nil
-	m.textMu.Unlock()
-	if s != "" && m.dev != nil {
-		m.dev.Text(s)
-	}
-}
-
-// touchSink 是手势能产生的三类触摸动作。
+// touchSink 是手势能产生的三类触摸动作，入参都是**设备坐标**。
 type touchSink interface {
-	TouchDown(x, y int)
-	TouchMove(x, y int)
-	TouchUp(x, y int)
+	TouchDown(rx, ry int)
+	TouchMove(rx, ry int)
+	TouchUp(rx, ry int)
 }
 
 // applyGesture 把鼠标事件翻译成触摸指令。
 //
-// 必须是严格的 down -> move* -> up。早先在 up 时又补发了一次 `uinput -T -c`
-// （点击），等于"一个没松手的手势 + 一次额外点击"：模拟器会把动画放两遍，
-// 而且那根手指永远不会抬起。所以这里只做配对，绝不额外补点击。
+// 必须严格 down -> move* -> up，绝不额外补一次点击：早先在 up 时又发了一次
+// `uinput -T -c`，等于"一个没松手的手势 + 一次额外点击"，动画会播两遍。
 func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
 	switch ev.Kind {
 	case EvDown:
 		if ev.Btn != 0 {
 			return
 		}
-		if m.pressed {
+		if m.pressed.Swap(true) {
 			// 上一个手势没收到 up 就先补上，避免叠两根手指
-			m.pressed = false
 			sink.TouchUp(x, y)
 		}
-		m.pressed = true
 		sink.TouchDown(x, y)
 	case EvMove:
-		if !m.pressed {
+		if !m.pressed.Load() {
 			return
 		}
 		sink.TouchMove(x, y)
@@ -676,56 +716,146 @@ func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
 			// 右键松手不能把左键拖动结束掉
 			return
 		}
-		if !m.pressed {
+		if !m.pressed.Swap(false) {
 			return
 		}
-		m.pressed = false
 		sink.TouchUp(x, y)
 	case EvWheel:
-		// 滚轮是独立的滑动手势，调用方另行处理
+		// 滚轮是独立的滑动手势，由 handle 单独处理
 	}
 }
 
-// toStream 把鼠标事件坐标换算成流分辨率下的像素坐标。
+// toDevice 把鼠标事件坐标换算成设备坐标，全程只用一个几何快照。
 //
-// 两种坐标空间必须分清，混用就是"点不准"的根源：
-//   - pixelMouse：事件带的是设备像素，直接减图像偏移即可，精度 1 像素
-//   - 否则：事件带的是格子序号（1 起），取格子中心，精度一格
-func (m *mirror) toStream(col, row int) (int, int, bool) {
-	return m.toStreamAt(col, row, false)
-}
-
-// toStreamAt 是 toStream 的实现。clamp=true 时把越界坐标夹到图像边缘，
-// 用于手势进行中的事件（保证 down/move/up 严格配对）。
-func (m *mirror) toStreamAt(col, row int, clamp bool) (int, int, bool) {
-	if m.imgW <= 0 || m.imgH <= 0 || m.img == nil {
+// clamp=true 时把越界坐标夹到图像边缘，用于手势进行中的事件
+// （保证 down/move/up 严格配对）。
+func (m *mirror) toDevice(col, row int, clamp bool) (rx, ry int, ok bool) {
+	im := m.imap.Load()
+	if im == nil || im.dispW <= 0 || im.dispH <= 0 {
 		return 0, 0, false
 	}
-	if m.pixelMouse {
-		px := col - 1 - m.imgOffX
-		py := row - 1 - m.imgOffY
+
+	var sx, sy int
+	if im.pixelMouse {
+		px := col - 1 - im.imgOffX
+		py := row - 1 - im.imgOffY
 		if clamp {
-			px = min(max(px, 0), m.imgW-1)
-			py = min(max(py, 0), m.imgH-1)
-		} else if px < 0 || py < 0 || px >= m.imgW || py >= m.imgH {
+			px = min(max(px, 0), im.dispW-1)
+			py = min(max(py, 0), im.dispH-1)
+		} else if px < 0 || py < 0 || px >= im.dispW || py >= im.dispH {
 			return 0, 0, false
 		}
-		return px * m.srcW / m.imgW, py * m.srcH / m.imgH, true
+		sx = px * im.srcW / im.dispW
+		sy = py * im.srcH / im.dispH
+	} else {
+		if im.imgCols <= 0 || im.imgRows <= 0 {
+			return 0, 0, false
+		}
+		rc := col - im.acol
+		rr := row - im.arow
+		if clamp {
+			rc = min(max(rc, 0), im.imgCols-1)
+			rr = min(max(rr, 0), im.imgRows-1)
+		} else if rc < 0 || rr < 0 || rc >= im.imgCols || rr >= im.imgRows {
+			return 0, 0, false
+		}
+		sx = (2*rc + 1) * im.srcW / (2 * im.imgCols)
+		sy = (2*rr + 1) * im.srcH / (2 * im.imgRows)
 	}
-	if m.imgCols <= 0 || m.imgRows <= 0 {
-		return 0, 0, false
+
+	// 流分辨率 → 设备分辨率
+	rx, ry = sx, sy
+	if im.realW > 0 && im.realH > 0 && im.srcW > 0 && im.srcH > 0 {
+		rx = sx * im.realW / im.srcW
+		ry = sy * im.realH / im.srcH
 	}
-	rc := col - m.acol
-	rr := row - m.arow
-	if clamp {
-		rc = min(max(rc, 0), m.imgCols-1)
-		rr = min(max(rr, 0), m.imgRows-1)
-	} else if rc < 0 || rr < 0 || rc >= m.imgCols || rr >= m.imgRows {
-		return 0, 0, false
+	return rx, ry, true
+}
+
+// queueText 累积文字，停顿 40ms 后一次性投进发送队列。
+func (m *mirror) queueText(s string) {
+	if m.dev == nil {
+		return
 	}
-	x := (2*rc + 1) * m.srcW / (2 * m.imgCols)
-	y := (2*rr + 1) * m.srcH / (2 * m.imgRows)
-	return x, y, true
+	m.textMu.Lock()
+	defer m.textMu.Unlock()
+	m.textBuf.WriteString(s)
+	m.textGen++
+	gen := m.textGen
+	if m.textTimer == nil {
+		m.textTimer = time.AfterFunc(40*time.Millisecond, func() { m.flushTextGen(gen) })
+	} else {
+		m.textTimer.Reset(40 * time.Millisecond)
+	}
+}
+
+// flushText 立刻把攒下的文字投进队列（退出前兜底用）。
+func (m *mirror) flushText() {
+	m.textMu.Lock()
+	defer m.textMu.Unlock()
+	m.publishTextLocked()
+}
+
+// flushTextGen 是定时回调。代际号对不上说明期间又打了字，这一批不该由
+// 这个旧回调发出——否则会把下一批提前冲掉。
+func (m *mirror) flushTextGen(gen int) {
+	m.textMu.Lock()
+	defer m.textMu.Unlock()
+	if gen != m.textGen {
+		return
+	}
+	if m.textTimer != nil {
+		m.textTimer.Stop()
+		m.textTimer = nil
+	}
+	m.publishTextLocked()
+}
+
+// publishTextLocked 把缓冲里的文字作为一批投进队列。调用方需持有 textMu。
+func (m *mirror) publishTextLocked() {
+	if m.textBuf.Len() == 0 {
+		return
+	}
+	batch := m.textBuf.String()
+	m.textBuf.Reset()
+	m.textCh <- textItem{text: batch}
+}
+
+// sendKey 先投递待发文字、再投递按键，保证 Enter 不会抢在文字前面。
+func (m *mirror) sendKey(code int) {
+	m.textMu.Lock()
+	defer m.textMu.Unlock()
+	m.publishTextLocked()
+	m.textCh <- textItem{key: code}
+}
+
+// drainText 退出前给发送队列一点时间排空，免得最后一句字没送出去。
+func (m *mirror) drainText(timeout time.Duration) {
+	if m.textCh == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if len(m.textCh) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// textWorker 是唯一往设备送文字和按键的协程，FIFO 顺序天然保序。
+func (m *mirror) textWorker() {
+	for it := range m.textCh {
+		if m.dev == nil {
+			continue
+		}
+		if it.text != "" {
+			m.dev.Text(it.text)
+		}
+		if it.key != 0 {
+			m.dev.Key(it.key)
+		}
+	}
 }
 
 // logf 写调试日志。绝不写 stdout/stderr：那会把光标推走、把画面顶上去。
