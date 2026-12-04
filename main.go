@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -248,12 +249,17 @@ type mirror struct {
 	pixelMouse bool   // 鼠标事件带的是像素坐标还是格子坐标
 	pressed    bool   // 当前是否按着（按下了就必须记得抬起）
 	snap       []byte // 复用：防撕裂的帧快照
-	imgOffX    int    // 图像左上角在窗格内的像素偏移
-	imgOffY    int
-	imgW       int // 图像像素尺寸
-	imgH       int
-	log        *os.File
-	frame      int64
+
+	// 打字要攒一下再发：每个字符单独跑一次 hdc 要 80ms，攒成一句只花一次。
+	textMu    sync.Mutex
+	textBuf   strings.Builder
+	textTimer *time.Timer
+	imgOffX   int // 图像左上角在窗格内的像素偏移
+	imgOffY   int
+	imgW      int // 图像像素尺寸
+	imgH      int
+	log       *os.File
+	frame     int64
 
 	rexWatch  bool
 	pendingCW atomicInt64
@@ -282,6 +288,7 @@ func (m *mirror) run() error {
 
 	for {
 		if m.quit.Load() {
+			m.flushText()
 			m.releaseTouch()
 			return nil
 		}
@@ -525,7 +532,12 @@ func (m *mirror) handle(ev Event) {
 		m.quit.Store(true)
 		return
 	}
-	if ev.Kind == EvKey {
+	switch ev.Kind {
+	case EvText:
+		m.queueText(ev.Text)
+		return
+	case EvKey:
+		m.flushText() // 打字和按键不能乱序
 		if ev.Code == keyEscape {
 			// Esc 不直接退出，避免误触
 			return
@@ -553,6 +565,33 @@ func (m *mirror) handle(ev Event) {
 		return
 	}
 	m.applyGesture(m.dev, ev, x, y)
+}
+
+// queueText 累积文字，停顿 40ms 后一次性发给模拟器。
+func (m *mirror) queueText(s string) {
+	if m.dev == nil {
+		return
+	}
+	m.textMu.Lock()
+	defer m.textMu.Unlock()
+	m.textBuf.WriteString(s)
+	if m.textTimer == nil {
+		m.textTimer = time.AfterFunc(40*time.Millisecond, m.flushText)
+	} else {
+		m.textTimer.Reset(40 * time.Millisecond)
+	}
+}
+
+// flushText 把攒下的文字发出去。按键之前必须先冲一次，保证顺序正确。
+func (m *mirror) flushText() {
+	m.textMu.Lock()
+	s := m.textBuf.String()
+	m.textBuf.Reset()
+	m.textTimer = nil
+	m.textMu.Unlock()
+	if s != "" && m.dev != nil {
+		m.dev.Text(s)
+	}
 }
 
 // touchSink 是手势能产生的三类触摸动作。

@@ -8,18 +8,21 @@ package main
 import (
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 )
 
 type EventKind int
 
 const (
-	EvNone  EventKind = iota
-	EvDown            // 手指按下
-	EvMove            // 拖动中
-	EvUp              // 抬手
-	EvWheel           // 滚轮，Amount 为 ±1
-	EvKey             // 按键，Code 是 OHOS keycode
-	EvQuit            // Ctrl-C / Ctrl-D，退出镜像
+	EvNone     EventKind = iota
+	EvDown               // 手指按下
+	EvMove               // 拖动中
+	EvUp                 // 抬手
+	EvWheel              // 滚轮，Amount 为 ±1
+	EvKey                // 按键，Code 是 OHOS keycode
+	EvQuit               // Ctrl-C / Ctrl-D，退出镜像
+	EvText               // 可打印 ASCII 字符，Text 有值
+	EvNonASCII           // 收到了设备端送不进去的字符（只用于提示）
 )
 
 // Event 是解析出来的原始终端事件，坐标是字符格子（1 起）。
@@ -30,6 +33,7 @@ type Event struct {
 	Row    int
 	Amount int
 	Code   int
+	Text   string
 }
 
 // InputParser 增量解析 stdin 字节流。
@@ -62,12 +66,41 @@ func (p *InputParser) parseOne() (Event, int, bool) {
 	if len(p.buf) == 0 {
 		return Event{}, 0, false
 	}
-	if p.buf[0] == 0x03 || p.buf[0] == 0x04 {
-		// raw 模式关掉了 ISIG，Ctrl-C 只能靠字节自己认
+	b := p.buf[0]
+
+	// raw 模式关掉了 ISIG，Ctrl-C 只能靠字节自己认
+	if b == 0x03 || b == 0x04 {
 		return Event{Kind: EvQuit}, 1, true
 	}
-	if p.buf[0] != 0x1b {
-		// 普通可打印字符，暂时忽略
+
+	// 控制字符映射成手机上的按键
+	switch b {
+	case 0x7f, 0x08:
+		return Event{Kind: EvKey, Code: keyDel}, 1, true
+	case 0x0d, 0x0a:
+		return Event{Kind: EvKey, Code: keyEnter}, 1, true
+	case 0x09:
+		return Event{Kind: EvKey, Code: keyTab}, 1, true
+	}
+
+	if b >= 0x20 && b < 0x7f {
+		// 可打印 ASCII，直接当文字送进模拟器
+		return Event{Kind: EvText, Text: string(rune(b))}, 1, true
+	}
+	if b >= 0x80 {
+		// 非 ASCII（中文等）：uinput -K -t 吃不下，但 uitest 可以，
+		// 由 Device.Text 按字符类型分流。
+		if !utf8.FullRune(p.buf) {
+			return Event{}, 0, false // 还没收全，等后续字节
+		}
+		r, size := utf8.DecodeRune(p.buf)
+		if r == utf8.RuneError && size <= 1 {
+			return Event{}, 1, true // 非法字节，丢掉
+		}
+		return Event{Kind: EvText, Text: string(r)}, size, true
+	}
+	if b != 0x1b {
+		// 其余控制字符忽略
 		return Event{}, 1, true
 	}
 	if len(p.buf) < 2 {
@@ -224,6 +257,9 @@ func (e Event) String() string {
 		return fmt.Sprintf("wheel(%d)", e.Amount)
 	case EvKey:
 		return fmt.Sprintf("key(%d)", e.Code)
+	case EvText:
+		return fmt.Sprintf("text(%q)", e.Text)
+
 	}
 	return "none"
 }

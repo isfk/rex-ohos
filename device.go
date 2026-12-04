@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // 触摸移动的平滑时长（毫秒）由 NewDevice 注入，默认 defaultMoveSmoothMS。
@@ -327,10 +328,72 @@ func (d *Device) Key(code int) {
 	d.send(fmt.Sprintf("uinput -K -d %d -u %d", code, code))
 }
 
-// Text 输入文本。
+// Text 把一段文字送进模拟器。
+//
+// 两条通道，按字符类型分流，顺序严格保持：
+//   - ASCII 走 `uinput -K -t`，快（约 80ms），一次可以送一整段
+//   - 非 ASCII 走 `uitest uiInput text`，慢（约 950ms），但它是无障碍/剪贴板
+//     通道，能吃中文和表情；代价是只能打进"当前已聚焦"的输入框
+//
+// 早先以为中文没法输入，是只试了 uinput 和模拟器的 -fill（两者都明确只支持
+// ASCII）；uitest 这条路是后来才找到的。
 func (d *Device) Text(s string) {
-	s = strings.ReplaceAll(s, "\n", " ")
-	d.send(fmt.Sprintf("uinput -K -t \"%s\"", s))
+	for _, cmd := range textCommands(s) {
+		d.send(cmd)
+	}
+}
+
+// textCommands 把一段文字拆成若干条设备命令，严格保持原有顺序。
+//
+// ASCII 走 `uinput -K -t`（约 80ms），非 ASCII 走 `uitest uiInput text`
+// （约 950ms，但能吃中文和表情）。两者交替出现时会切分成多条，顺序不能乱。
+func textCommands(s string) []string {
+	const maxASCII = 128
+	const maxWide = 300
+
+	var out []string
+	var ascii, wide strings.Builder
+
+	flushASCII := func() {
+		for ascii.Len() > 0 {
+			n := min(ascii.Len(), maxASCII)
+			out = append(out, "uinput -K -t "+shellQuote(ascii.String()[:n]))
+			rest := ascii.String()[n:]
+			ascii.Reset()
+			ascii.WriteString(rest)
+		}
+	}
+	flushWide := func() {
+		str := wide.String()
+		wide.Reset()
+		for len(str) > 0 {
+			n := min(len(str), maxWide)
+			// 别把多字节字符切成两半
+			for n < len(str) && !utf8.RuneStart(str[n]) {
+				n--
+			}
+			out = append(out, "uitest uiInput text "+shellQuote(str[:n]))
+			str = str[n:]
+		}
+	}
+
+	for _, r := range s {
+		if r >= 0x20 && r < 0x7f {
+			flushWide()
+			ascii.WriteRune(r)
+			continue
+		}
+		flushASCII()
+		wide.WriteRune(r)
+	}
+	flushASCII()
+	flushWide()
+	return out
+}
+
+// shellQuote 把字符串包成设备 shell 里安全的单引号字面量。
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // Close 释放资源。现在没有长驻进程了，留个口子方便以后加。

@@ -1,0 +1,92 @@
+package main
+
+// text_test.go —— 文字要按字符类型分流到两条设备通道，且顺序不能乱。
+//
+//	ASCII  → uinput -K -t        （快，约 80ms）
+//	非 ASCII → uitest uiInput text （慢，约 950ms，但能吃中文）
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestTextCommandsSplitByKind(t *testing.T) {
+	got := textCommands("abc中文def")
+	want := []string{
+		"uinput -K -t 'abc'",
+		"uitest uiInput text '中文'",
+		"uinput -K -t 'def'",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("得到 %d 条命令，期望 %d 条：%v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 条命令是 %q，期望 %q（整体 %v）", i, got[i], want[i], got)
+		}
+	}
+}
+
+// TestTextCommandsOnlyASCII 纯 ASCII 只应该产生一条命令（攒批的意义所在）。
+func TestTextCommandsOnlyASCII(t *testing.T) {
+	got := textCommands("hello world")
+	if len(got) != 1 || got[0] != "uinput -K -t 'hello world'" {
+		t.Fatalf("纯 ASCII 应合并成一条，实际 %v", got)
+	}
+}
+
+// TestTextCommandsQuoting 特殊字符必须被单引号保护住，不能变成 shell 语法。
+func TestTextCommandsQuoting(t *testing.T) {
+	got := textCommands(`it's $HOME; rm -rf /`)
+	if len(got) != 1 {
+		t.Fatalf("应只有一条命令，实际 %v", got)
+	}
+	// 内嵌单引号必须转义成 '\''
+	if !strings.Contains(got[0], `'\''`) {
+		t.Fatalf("单引号没有转义：%q", got[0])
+	}
+	// 危险字符必须整体落在单引号里
+	if !strings.HasPrefix(got[0], "uinput -K -t '") || !strings.HasSuffix(got[0], "'") {
+		t.Fatalf("命令没有被单引号整体包裹：%q", got[0])
+	}
+}
+
+// TestTextCommandsLongASCII 长文本要切段，每段不超过 128 字节。
+func TestTextCommandsLongASCII(t *testing.T) {
+	long := strings.Repeat("a", 300)
+	got := textCommands(long)
+	if len(got) != 3 {
+		t.Fatalf("300 字符应切成 3 段，实际 %d 段", len(got))
+	}
+	var back strings.Builder
+	for _, c := range got {
+		body := strings.TrimSuffix(strings.TrimPrefix(c, "uinput -K -t '"), "'")
+		if len(body) > 128 {
+			t.Fatalf("单段 %d 字节，超过 128", len(body))
+		}
+		back.WriteString(body)
+	}
+	if back.String() != long {
+		t.Fatal("切段后拼回来和原文不一致")
+	}
+}
+
+// TestTextCommandsChineseNoSplitRune 中文切段不能把字符切成两半。
+func TestTextCommandsChineseNoSplitRune(t *testing.T) {
+	long := strings.Repeat("中", 400) // 1200 字节
+	got := textCommands(long)
+	if len(got) < 2 {
+		t.Fatalf("1200 字节的中文应该被切段，实际 %d 段", len(got))
+	}
+	var back strings.Builder
+	for _, c := range got {
+		body := strings.TrimSuffix(strings.TrimPrefix(c, "uitest uiInput text '"), "'")
+		if !strings.HasPrefix(body, "中") {
+			t.Fatalf("切段把字符切坏了：%q", body)
+		}
+		back.WriteString(body)
+	}
+	if back.String() != long {
+		t.Fatal("中文切段后拼回来和原文不一致")
+	}
+}

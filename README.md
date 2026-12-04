@@ -53,7 +53,26 @@ rex run --split=below --ratio 55 -- ./rex-ohos-input
 滚轮：一格 = 1/16 屏高，多做会合并成一次拖拽，避免排队后"停不下来"。
 | `-dump FILE` | 把第一帧缩放结果存成 PNG（排查颜色问题用） |
 
-操作：**鼠标左键 = 点按**，**拖动 = 滑动/滚动**，**滚轮 = 上下滑一屏**，**Ctrl-C 退出**。
+操作：
+
+| 输入 | 效果 |
+|---|---|
+| 鼠标左键 | 点按 |
+| 鼠标拖动 | 滑动（滚动列表、翻页） |
+| 滚轮 | 一次滚 1/16 屏高，连转会合并成一次拖拽 |
+| 键盘字符 | 输入到模拟器，ASCII 和中文都行 |
+| Enter / Backspace / Tab / 方向键 | 对应手机按键 |
+| Ctrl-C | 退出镜像 |
+
+打字会攒 40ms 再发一次，避免每个字符都跑一次 hdc（单次要 80ms）。按键前
+会先把待发的文字冲出去，保证顺序。
+
+文字按字符类型走两条通道，顺序严格保持：
+
+| 字符 | 通道 | 代价 |
+|---|---|---|
+| ASCII | `uinput -K -t` | 约 80ms |
+| 中文 / 表情 | `uitest uiInput text` | 约 950ms，且只能打进**当前已聚焦**的输入框 |
 
 ## 坐标是怎么对齐的
 
@@ -123,6 +142,12 @@ rex run --split=below --ratio 55 -- ./rex-ohos-input
   连转多格只会执行一次拖拽。
 - **`uinput -M -s`（滚轮事件）在设备上不生效**。它只打印 `scroll wheel N`，
   画面纹丝不动——模拟器没把鼠标滚轮映射成列表滚动。
+- **中文要走 `uitest`，`uinput` 吃不下**。`uinput -K -t '你好'` 直接报
+  `The character of index 0 is invalid`（`café` 在第 3 个字节就失败），模拟器自带的
+  `Emulator -fill "<id> <text>"` 也一样只支持 ASCII。中文只能走
+  `uitest uiInput text`——它走的是无障碍/剪贴板通道，支持 Unicode，也是这套工具里
+  唯一能吃中文的路径。设备上的 `paste` 是 Unix 的文本合并、`ime` 是输入法管理，
+  都不是剪贴板通道，别走错。
 - **鼠标模式 `-M` 在设备上拖拽无效**（实测页面不响应），只能用触摸模式 `-T`，
   而且两者速度一样（约 13 次/秒）。
 - **共享内存要拷贝再缩放**。那块缓冲区模拟器正在写，直接读会拿到"半新半旧"
@@ -165,7 +190,8 @@ rex run --split=below --ratio 55 -- ./rex-ohos-input
 - 只在 **macOS** 验证过。模拟器的 `-streamOutput` 本身就只支持 Linux/macOS。
 - 画面是**整帧重传**（zlib 压缩 + base64 + 分块 APC），没有做脏矩形或视频编码。
   大窗格 + 高帧率会吃 CPU，`-fps` 调低一点更舒服。
-- 键位只映射了导航键（方向键、回车、退格、Home/End 等），文字输入还没接。
+- 中文输入依赖 `uitest`，需要目标输入框**已聚焦**；在真机上可能要先打开
+  UxTestService（模拟器上开箱可用）。
 - 滚动是模拟滑动手势（一个屏幕高度的 1/6），不是真滚轮事件。
 
 ## 文件结构
@@ -178,6 +204,6 @@ rex run --split=below --ratio 55 -- ./rex-ohos-input
 | `kitty.go` | Kitty graphics protocol 编码与分块 |
 | `tty.go` | raw 模式、窗格像素尺寸 |
 | `cellsize.go` | 问 Rex 要真实格子像素与鼠标模式（含 CSI 16t 回退） |
-| `input.go` | SGR 鼠标 / 按键序列解析 |
+| `input.go` | SGR 鼠标 / 按键 / 文字序列解析 |
 | `device.go` | hdc + uinput 输入注入（含拖动合并） |
 | `selftest.go` | `testkitty` 自检与 PNG 落盘 |
