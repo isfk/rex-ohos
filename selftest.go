@@ -5,7 +5,7 @@ package main
 // 排查"颜色不对"时用它把问题切成两半：图案本身正确 → 协议没问题，
 // 锅在帧缩放；图案也错 → 锅在协议或终端渲染。
 //
-// 用法：rex-ohos-input testkitty [-fmt 32] [-w 200] [-h 400]
+// 用法：rex-ohos testkitty [-fmt 32] [-w 200] [-h 400]
 
 import (
 	"flag"

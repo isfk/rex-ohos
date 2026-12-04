@@ -1,3 +1,3 @@
-module github.com/shen/rex-ohos-input
+module github.com/shen/rex-ohos
 
 go 1.27.4

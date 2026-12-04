@@ -1,4 +1,4 @@
-# rex-ohos-input
+# rex-ohos
 
 把 **HarmonyOS 模拟器**塞进 [Rex](https://www.superlogical.com/rex/) 的一个窗格里——画面实时显示，鼠标键盘直接操作。
 
@@ -26,17 +26,17 @@
 ## 用法
 
 ```bash
-go build -o rex-ohos-input .
+go build -o rex-ohos .
 
 # 1. 看一眼环境（hdc / 模拟器 / 共享内存 / 窗格尺寸）
-./rex-ohos-input doctor
+./rex-ohos doctor
 
 # 2. 无窗口启动一个模拟器，并让它导出画面
-./rex-ohos-input up "Pura 90 Pro"        # 默认 hdc 端口 12345
-./rex-ohos-input up --window "Pura 90 Pro"   # 想同时看模拟器自己的窗口就加这个
+./rex-ohos up "Pura 90 Pro"        # 默认 hdc 端口 12345
+./rex-ohos up --window "Pura 90 Pro"   # 想同时看模拟器自己的窗口就加这个
 
 # 3. 在 Rex 里开一个窗格跑起来
-rex run --split=below --ratio 55 -- ./rex-ohos-input
+rex run --split=below --ratio 55 -- ./rex-ohos
 ```
 
 | 参数 | 说明 |
@@ -46,7 +46,7 @@ rex run --split=below --ratio 55 -- ./rex-ohos-input
 | `-no-input` | 只看画面，不注入输入 |
 | `-dry-run` | 只打印要下发的命令，不真的执行 |
 | `-debug` | 把事件、几何、hdc 往返写进日志文件（不写终端） |
-| `-log FILE` | 指定 `-debug` 的日志路径，默认 `/tmp/rex-ohos-input.log` |
+| `-log FILE` | 指定 `-debug` 的日志路径，默认 `/tmp/rex-ohos.log` |
 | `-stats` | 每 2 秒输出帧率与分段耗时 |
 | `-drag-smooth N` | 拖动平滑时长（毫秒），默认 40；小=跟手但发涩，大=顺滑但滞后 |
 
@@ -166,7 +166,7 @@ rex run --split=below --ratio 55 -- ./rex-ohos-input
   画面就变成彩虹斜纹。`scale_test.go` 里留了回归测试。
 - **Kitty 用 `f=32`（RGBA）**。`f=24`（RGB）还留着开关，但在 Rex 上没有验证过。
 - **调试日志绝对不能写终端**。写一行 stderr 就把光标推一行，图像跟着下移，
-  点击立刻开始偏移。所以 `-debug` 一律写文件（默认 `/tmp/rex-ohos-input.log`）。
+  点击立刻开始偏移。所以 `-debug` 一律写文件（默认 `/tmp/rex-ohos.log`）。
 
 ## 性能
 

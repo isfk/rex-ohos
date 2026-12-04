@@ -1,6 +1,6 @@
 package main
 
-// rex-ohos-input —— 把 HarmonyOS 模拟器的画面与操作，塞进 Rex 的一个窗格。
+// rex-ohos —— 把 HarmonyOS 模拟器的画面与操作，塞进 Rex 的一个窗格。
 //
 // 思路：模拟器以 -streamOutput 把每一帧写进 POSIX 共享内存；本程序读出帧，
 // 缩放后按 Kitty graphics protocol 画到当前终端窗格里；键盘鼠标事件则通过
@@ -33,7 +33,7 @@ func main() {
 		case "testkitty":
 			os.Exit(cmdTestKitty(os.Args[2:]))
 		case "version", "-v", "--version":
-			fmt.Printf("rex-ohos-input %s\n", version)
+			fmt.Printf("rex-ohos %s\n", version)
 			return
 		}
 	}
@@ -66,12 +66,12 @@ func cmdMirror(args []string) int {
 	fs.BoolVar(&o.debug, "debug", false, "输出调试信息")
 	fs.IntVar(&o.fmt, "fmt", 32, "Kitty 图像格式：32=RGBA，24=RGB")
 	fs.StringVar(&o.dump, "dump", "", "把第一帧缩放结果写成 PNG（调试用）")
-	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认 /tmp/rex-ohos-input.log）")
+	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认 /tmp/rex-ohos.log）")
 	fs.BoolVar(&o.stats, "stats", false, "每 2 秒打一次帧率与分段耗时")
 	fs.IntVar(&o.dragSmooth, "drag-smooth", defaultMoveSmoothMS,
 		"拖动平滑时长（毫秒）。小=跟手但发涩，大=顺滑但滞后；0 会让拖动失效")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "用法：rex-ohos-input [flags]\n      rex-ohos-input up -- <实例名>\n      rex-ohos-input doctor\n\n")
+		fmt.Fprintf(os.Stderr, "用法：rex-ohos [flags]\n      rex-ohos up -- <实例名>\n      rex-ohos doctor\n\n")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(args)
@@ -80,9 +80,9 @@ func cmdMirror(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		if o.emu != "" {
-			fmt.Fprintf(os.Stderr, "   试试：rex-ohos-input up %s\n", o.emu)
+			fmt.Fprintf(os.Stderr, "   试试：rex-ohos up %s\n", o.emu)
 		} else {
-			fmt.Fprintln(os.Stderr, "   试试：rex-ohos-input up \"Pura 90 Pro\"")
+			fmt.Fprintln(os.Stderr, "   试试：rex-ohos up \"Pura 90 Pro\"")
 		}
 		return 1
 	}
@@ -179,7 +179,7 @@ func cmdMirror(args []string) int {
 	if o.debug || o.stats {
 		path := o.logPath
 		if path == "" {
-			path = "/tmp/rex-ohos-input.log"
+			path = "/tmp/rex-ohos.log"
 		}
 		if f, ferr := os.Create(path); ferr == nil {
 			m.log = f
@@ -192,7 +192,7 @@ func cmdMirror(args []string) int {
 		m.dev.Log = m.log
 	}
 	m.rexWatch = rexOK
-	m.logf("rex-ohos-input 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v\n",
+	m.logf("rex-ohos 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v\n",
 		port, m.srcW, m.srcH, cw, ch, cellSrc, pixelMouse)
 
 	// 退出信号
@@ -681,7 +681,7 @@ func resolvePort(given int) (int, error) {
 	if p := portFromHDC(); p > 0 {
 		return p, nil
 	}
-	return 0, errors.New("没有找到正在运行的模拟器；先 `rex-ohos-input up` 启动一个，或用 -port 指定端口")
+	return 0, errors.New("没有找到正在运行的模拟器；先 `rex-ohos up` 启动一个，或用 -port 指定端口")
 }
 
 // portFromHDC 从 hdc list targets 里挑一个 127.0.0.1:<port>。
@@ -741,7 +741,7 @@ func cmdUp(args []string) int {
 		return 1
 	}
 	fmt.Fprintf(os.Stderr, "▶ 模拟器「%s」正在启动，hdc 端口 %d\n", name, *port)
-	fmt.Fprintf(os.Stderr, "  等它开机完成后运行：rex-ohos-input -port %d\n", *port)
+	fmt.Fprintf(os.Stderr, "  等它开机完成后运行：rex-ohos -port %d\n", *port)
 	return 0
 }
 
@@ -757,7 +757,7 @@ func emulatorPaths() (exe, instanceRoot string, err error) {
 
 // cmdDoctor 打印环境自检信息。
 func cmdDoctor() int {
-	fmt.Printf("rex-ohos-input %s\n\n", version)
+	fmt.Printf("rex-ohos %s\n\n", version)
 
 	if hdc, err := findHDC(); err != nil {
 		fmt.Printf("hdc        ❌ %v\n", err)
