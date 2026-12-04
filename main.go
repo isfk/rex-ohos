@@ -52,7 +52,8 @@ type options struct {
 	dump       string
 	logPath    string
 	stats      bool
-	dragSmooth int
+	dragSpeed  int
+	scrollStep int
 }
 
 func cmdMirror(args []string) int {
@@ -68,8 +69,10 @@ func cmdMirror(args []string) int {
 	fs.StringVar(&o.dump, "dump", "", "把第一帧缩放结果写成 PNG（调试用）")
 	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认 /tmp/rex-ohos.log）")
 	fs.BoolVar(&o.stats, "stats", false, "每 2 秒打一次帧率与分段耗时")
-	fs.IntVar(&o.dragSmooth, "drag-smooth", defaultMoveSmoothMS,
-		"拖动平滑时长（毫秒）。小=跟手但发涩，大=顺滑但滞后；0 会让拖动失效")
+	fs.IntVar(&o.dragSpeed, "drag-speed", defaultDragSpeed,
+		"拖动时允许的最大手指速度（设备像素/秒）。过高会惯性滑过头；默认 500")
+	fs.IntVar(&o.scrollStep, "scroll-step", defaultScrollStep,
+		"滚轮每格滚动 = 屏高/该值。值越大滚得越少；默认 32")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "用法：rex-ohos [flags]\n      rex-ohos up -- <实例名>\n      rex-ohos doctor\n\n")
 		fs.PrintDefaults()
@@ -135,8 +138,8 @@ func cmdMirror(args []string) int {
 		} else {
 			defer dev.Close()
 			dev.DryRun = o.dryRun
-			if o.dragSmooth > 0 {
-				dev.MoveSmoothMS = o.dragSmooth
+			if o.dragSpeed > 0 {
+				dev.DragSpeed = o.dragSpeed
 			}
 			// 流分辨率必须同步给 Device，否则坐标不会换算成真机分辨率
 			dev.StreamW, dev.StreamH = int(hdr.Width), int(hdr.Height)
@@ -192,8 +195,8 @@ func cmdMirror(args []string) int {
 		m.dev.Log = m.log
 	}
 	m.rexWatch = rexOK
-	m.logf("rex-ohos 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v\n",
-		port, m.srcW, m.srcH, cw, ch, cellSrc, pixelMouse)
+	m.logf("rex-ohos 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v，输入通道 %v\n",
+		port, m.srcW, m.srcH, cw, ch, cellSrc, pixelMouse, m.dev != nil)
 
 	// 退出信号
 	sigc := make(chan os.Signal, 1)
@@ -557,7 +560,7 @@ func (m *mirror) handle(ev Event) {
 	if ev.Kind == EvWheel {
 		// 一格滚轮滚动 1/16 屏高。累积合并由 Device.Scroll 负责，
 		// 这里只负责把"几格"折算成像素。
-		dy := m.srcH / 16
+		dy := m.srcH / max(1, m.opts.scrollStep)
 		if ev.Amount < 0 {
 			dy = -dy
 		}

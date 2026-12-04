@@ -25,15 +25,29 @@ import (
 	"unicode/utf8"
 )
 
-// 触摸移动的平滑时长（毫秒）由 NewDevice 注入，默认 defaultMoveSmoothMS。
+// 拖动速度上限（设备像素/秒）。
 //
-// 这个值很讲究：
-//   - 0  → 设备端根本不产生移动事件，直接表现为"按住拖不动"
-//   - 小  → 每条命令约 82ms+smooth 返回来，手指"跳一下停一下"，看着抖
-//   - 大  → 手指连续移动的时间占比高、更顺，但整体明显滞后
+// 松手时系统会根据手势速度决定是否“甩”出去。实测（连续 5 步、每步 40px、
+// 总拖拽 200px）：
 //
-// 单条命令实测：smooth=8 → 92ms，40 → 134ms，100 → 247ms。
+//	250 px/s → 实际滚 200px（1.00 倍，正好跟手）
+//	500 px/s → 实际滚 330px（1.65 倍，还是滑过头）
+//	125 px/s → 实际滚  90px（0.45 倍，太慢反而滚不到位）
+//
+// 既不能快也不能太慢，250 是甜点。实现上不是给固定平滑时长，而是按距离
+// 反推：小距离自动很短（跟手），大跳才拉长，速度恒在阈值附近。
+const defaultDragSpeed = 250
+
+// defaultMoveSmoothMS 是没给速度时的平滑时长兼最小响应。
+// 注意 0 会让设备端完全不产生移动事件（表现为“按住拖不动”）。
 const defaultMoveSmoothMS = 40
+
+// maxMoveSmoothMS 限制单次平滑时长，避免大跳时卡住太久。
+const maxMoveSmoothMS = 600
+
+// defaultScrollStep 是滚轮每格滚动量的默认值：屏高 / 该值。
+// 值越大滚得越少。早先写死 16，实测偏快，改到 32。
+const defaultScrollStep = 32
 
 // Device 是模拟器的一条输入通道。
 type Device struct {
@@ -45,11 +59,11 @@ type Device struct {
 	HDCPath string
 	Log     io.Writer // 调试输出；nil 表示不打
 	DryRun  bool
-	// MoveSmoothMS 是触摸移动的平滑时长，见 defaultMoveSmoothMS 的说明。
-	MoveSmoothMS int
-	lastX        int
-	lastY        int
-	mu           sync.Mutex
+	// DragSpeed 是拖动时允许的最大手指速度（设备像素/秒），见 defaultDragSpeed。
+	DragSpeed int
+	lastX     int
+	lastY     int
+	mu        sync.Mutex
 
 	// 拖动是“最新位置覆盖”而不是排队：鼠标一抖就是几十个 move 事件，
 	// 每个都 fork 一个 hdc（几十毫秒），排起队来松手后还在回放。
@@ -73,7 +87,7 @@ func NewDevice(port int) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Device{Port: port, HDCPath: hdc, MoveSmoothMS: defaultMoveSmoothMS}
+	d := &Device{Port: port, HDCPath: hdc, DragSpeed: defaultDragSpeed}
 	if err := d.probeResolution(); err != nil {
 		// 分辨率探测失败不致命，退化为按流分辨率下发
 		fmt.Fprintf(os.Stderr, "警告：探测真机分辨率失败（%v），按流分辨率下发坐标\n", err)
@@ -210,14 +224,34 @@ func (d *Device) moveLoop() {
 		if tx == fromX && ty == fromY {
 			continue
 		}
-		// 最后一个参数是平滑时长，必须给一个非零值：给 0 设备端不产生任何
-		// 移动事件（实测"按住拖不动"就是这么来的）。也不宜太大，单条命令的
-		// 耗时约 82ms + 1.3×smooth，值越大拖动越滞后。
-		d.send(fmt.Sprintf("uinput -T -m %d %d %d %d %d", fromX, fromY, tx, ty, d.MoveSmoothMS))
+		// 平滑时长按距离反推，把手指速度压在 DragSpeed 以下：给固定的
+		// 小时长会让速度过快，松手被判为"甩"，内容会多滑一倍；给固定
+		// 大时长又会让小距离也发蔫。注意不能给 0，设备端会完全不移动。
+		dx, dy := tx-fromX, ty-fromY
+		if dx < 0 {
+			dx = -dx
+		}
+		if dy < 0 {
+			dy = -dy
+		}
+		if dist := max(dx, dy); dist > 0 {
+			smooth := d.moveSmoothFor(dist)
+			d.send(fmt.Sprintf("uinput -T -m %d %d %d %d %d", fromX, fromY, tx, ty, smooth))
+		}
 		d.moveMu.Lock()
 		d.lastX, d.lastY = tx, ty
 		d.moveMu.Unlock()
 	}
+}
+
+// moveSmoothFor 按距离算出平滑时长，使手指速度不超过 DragSpeed。
+//
+// 小距离自动很短（跟手），大跳才拉长，整体速度恒在惯性阈值以下。
+func (d *Device) moveSmoothFor(dist int) int {
+	if d.DragSpeed <= 0 {
+		return defaultMoveSmoothMS
+	}
+	return min(max(dist*1000/d.DragSpeed, 8), maxMoveSmoothMS)
 }
 
 // waitMoves 等后台的移动命令都发完，保证抬手不会插到移动前面。
