@@ -112,6 +112,35 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
+func TestDrainTextWaitsForInFlightItem(t *testing.T) {
+	m := &mirror{textCh: make(chan textItem, 1)}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m.textCh <- textItem{}
+	m.textInFlight.v.Add(1)
+	go func() {
+		for range m.textCh {
+			close(started)
+			<-release
+			m.textInFlight.v.Add(-1)
+		}
+	}()
+	<-started
+	done := make(chan struct{})
+	go func() { m.drainText(time.Second); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("队列已空但发送仍在途时 drainText 提前返回")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("发送完成后 drainText 没有返回")
+	}
+}
+
 // TestTextBatchingFlushes 连打几个字符后必须真的下发。
 //
 // 回归：定时器曾经用 Reset 复用旧闭包，而闭包捕获的是旧代际号，
@@ -128,7 +157,7 @@ func TestTextBatchingFlushes(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(buf.String(), "'abc'") {
+		if strings.Contains(buf.String(), "<3 字>") {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -153,7 +182,7 @@ func TestTextThenKeyOrder(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	out := buf.String()
-	iText := strings.Index(out, "'hi'")
+	iText := strings.Index(out, "<2 字>")
 	iKey := strings.Index(out, "2054")
 	if iText < 0 || iKey < 0 || iText > iKey {
 		t.Fatalf("顺序不对，日志：%q", out)

@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // hdcTimeout 是单条设备命令的执行上限。
@@ -285,7 +286,7 @@ func cmdUI(args []string) int {
 		fmt.Fprintf(os.Stderr, "❌ 解析控件树失败：%v\n", err)
 		return 1
 	}
-	fmt.Printf("# %s  %s\n", root.Attr.BundleName, time.Now().Format("15:04:05"))
+	fmt.Printf("# %s  %s\n", escapeCtl(root.Attr.BundleName), time.Now().Format("15:04:05"))
 	printTree(&root, 0, *all)
 	return 0
 }
@@ -295,12 +296,12 @@ func printTree(n *uiNode, depth int, all bool) {
 	if all || n.interesting() {
 		r, ok := parseRect(n.Attr.Bounds)
 		pad := strings.Repeat("  ", depth)
-		line := fmt.Sprintf("%s%s", pad, n.Attr.Type)
+		line := fmt.Sprintf("%s%s", pad, escapeCtl(n.Attr.Type))
 		if n.Attr.ID != "" {
-			line += " #" + n.Attr.ID
+			line += " #" + escapeCtl(n.Attr.ID)
 		}
 		if n.Attr.Text != "" {
-			line += " \"" + n.Attr.Text + "\""
+			line += " \"" + escapeCtl(n.Attr.Text) + "\""
 		}
 		if ok && r.valid() {
 			cx, cy := r.center()
@@ -317,6 +318,30 @@ func printTree(n *uiNode, depth int, all bool) {
 	for i := range n.Children {
 		printTree(&n.Children[i], depth+1, all)
 	}
+}
+
+// escapeCtl 防止设备返回的控制字符伪造终端输出；有效 UTF-8 可打印字符保留。
+func escapeCtl(s string) string {
+	var b strings.Builder
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, "\\x%02X", s[0])
+			s = s[1:]
+			continue
+		}
+		s = s[size:]
+		if r <= 0x1f || (r >= 0x7f && r <= 0x9f) {
+			if r <= 0xff {
+				fmt.Fprintf(&b, "\\x%02X", r)
+			} else {
+				fmt.Fprintf(&b, "\\u%04X", r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // findNodes 按 id 精确匹配或按文本包含匹配，返回所有命中节点。
@@ -377,7 +402,7 @@ func cmdClick(args []string) int {
 		}
 		hits := findNodes(&root, *id, *text)
 		if len(hits) == 0 {
-			fmt.Fprintf(os.Stderr, "❌ 没找到匹配的控件（id=%q text=%q）\n", *id, *text)
+			fmt.Fprintf(os.Stderr, "❌ 没找到匹配的控件（id=%q text=%q）\n", escapeCtl(*id), escapeCtl(*text))
 			return 1
 		}
 		// 优先取"可点击"的节点：按文本匹配很容易同时命中父容器和按钮，
@@ -406,7 +431,7 @@ func cmdClick(args []string) int {
 		r, _ := parseRect(picked.Attr.Bounds)
 		x, y = r.center()
 		fmt.Fprintf(os.Stderr, "→ %s #%s \"%s\" 中心 (%d,%d)\n",
-			picked.Attr.Type, picked.Attr.ID, picked.Attr.Text, x, y)
+			escapeCtl(picked.Attr.Type), escapeCtl(picked.Attr.ID), escapeCtl(picked.Attr.Text), x, y)
 	default:
 		if len(pos) < 2 {
 			fmt.Fprintln(os.Stderr, "用法：rex-ohos click --id <控件id> | --text <文本> | <x> <y>")

@@ -267,7 +267,7 @@ func cmdWait(args []string) int {
 				msg = fmt.Sprintf("；最后一次采样失败：%v", perr)
 			}
 			fmt.Fprintf(os.Stderr, "❌ 超时 %v，仍未等到控件%s（id=%q text=%q）%s\n",
-				*timeout, want, *id, *text, msg)
+				*timeout, want, escapeCtl(*id), escapeCtl(*text), msg)
 			return 1
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -292,12 +292,12 @@ func waitProbe(port int, id, text string) (found bool, desc string, err error) {
 		return false, "未出现", nil
 	}
 	n := hits[0]
-	desc = n.Attr.Type
+	desc = escapeCtl(n.Attr.Type)
 	if n.Attr.ID != "" {
-		desc += " #" + n.Attr.ID
+		desc += " #" + escapeCtl(n.Attr.ID)
 	}
 	if n.Attr.Text != "" {
-		desc += fmt.Sprintf(" %q", n.Attr.Text)
+		desc += fmt.Sprintf(" %q", escapeCtl(n.Attr.Text))
 	}
 	return true, desc, nil
 }

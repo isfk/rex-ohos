@@ -153,12 +153,12 @@ func (d *Device) hdcOnce(shellCmd string) (string, error) {
 // "Not support stdio TTY mode" 然后 "Command aborted"，stdin 里的命令
 // 全被吞掉。所以这里老老实实每条命令 fork 一次 hdc。代价是每次多几十
 // 毫秒，但触摸手势的顺序天然由串行执行保证，反而更稳。
-func (d *Device) send(cmdline string) {
+func (d *Device) send(cmdline string) error {
 	if d.DryRun {
 		if d.Log != nil {
-			fmt.Fprintf(d.Log, "[dry] %s\n", cmdline)
+			fmt.Fprintf(d.Log, "[dry] %s\n", redactCommand(cmdline))
 		}
-		return
+		return nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -170,12 +170,30 @@ func (d *Device) send(cmdline string) {
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if d.Log != nil {
-		fmt.Fprintf(d.Log, "[hdc] %s -> %s", cmdline, strings.TrimSpace(string(out)))
+		fmt.Fprintf(d.Log, "[hdc] %s -> %s", redactCommand(cmdline), strings.TrimSpace(string(out)))
 		if err != nil {
 			fmt.Fprintf(d.Log, " (%v)", err)
 		}
 		fmt.Fprintln(d.Log)
 	}
+	return err
+}
+
+func redactCommand(cmdline string) string {
+	if strings.HasPrefix(cmdline, "uinput -K -t '") {
+		return fmt.Sprintf("uinput -K -t <%d 字>", utf8.RuneCountInString(unquoteShell(cmdline[len("uinput -K -t "):])))
+	}
+	if strings.HasPrefix(cmdline, "uitest uiInput text '") {
+		return fmt.Sprintf("uitest uiInput text <%d 字>", utf8.RuneCountInString(unquoteShell(cmdline[len("uitest uiInput text "):])))
+	}
+	return cmdline
+}
+
+func unquoteShell(s string) string {
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], `'\''`, "'")
+	}
+	return s
 }
 
 // 这里的坐标全部是**设备坐标**：流分辨率 → 真机分辨率的换算由 mirror
@@ -183,9 +201,12 @@ func (d *Device) send(cmdline string) {
 // 早先两边各存一份比例，事件可能用旧几何做命中、用新比例换算，坐标就飘了。
 
 // TouchDown 按下。
-func (d *Device) TouchDown(rx, ry int) {
+func (d *Device) TouchDown(rx, ry int) error {
+	if err := d.send(fmt.Sprintf("uinput -T -d %d %d", rx, ry)); err != nil {
+		return err
+	}
 	d.setLast(rx, ry)
-	d.send(fmt.Sprintf("uinput -T -d %d %d", rx, ry))
+	return nil
 }
 
 // TouchMove 拖动到新位置。
@@ -234,11 +255,10 @@ func (d *Device) moveLoop() {
 		}
 		if dist := max(dx, dy); dist > 0 {
 			smooth := d.moveSmoothFor(dist)
-			d.send(fmt.Sprintf("uinput -T -m %d %d %d %d %d", fromX, fromY, tx, ty, smooth))
+			if err := d.send(fmt.Sprintf("uinput -T -m %d %d %d %d %d", fromX, fromY, tx, ty, smooth)); err == nil {
+				d.setLast(tx, ty)
+			}
 		}
-		d.moveMu.Lock()
-		d.lastX, d.lastY = tx, ty
-		d.moveMu.Unlock()
 	}
 }
 
@@ -266,10 +286,13 @@ func (d *Device) waitMoves() {
 }
 
 // TouchUp 抬起（设备坐标）。
-func (d *Device) TouchUp(rx, ry int) {
+func (d *Device) TouchUp(rx, ry int) error {
 	d.waitMoves()
-	d.send(fmt.Sprintf("uinput -T -u %d %d", rx, ry))
+	if err := d.send(fmt.Sprintf("uinput -T -u %d %d", rx, ry)); err != nil {
+		return err
+	}
 	d.setLast(rx, ry)
+	return nil
 }
 
 // setLast 统一在 moveMu 下写 lastX/lastY。
@@ -359,13 +382,14 @@ func (d *Device) swipeOnce(x, y, dy int) {
 	total := max(2*minPressMS, dist*2)
 	total = min(total, maxDragTotalMS)
 
-	d.send(fmt.Sprintf("uinput -T -g %d %d %d %d %d %d", x, y, x, y+dy, minPressMS, total))
-	d.setLast(x, y+dy)
+	if err := d.send(fmt.Sprintf("uinput -T -g %d %d %d %d %d %d", x, y, x, y+dy, minPressMS, total)); err == nil {
+		d.setLast(x, y+dy)
+	}
 }
 
 // Key 按下并释放一个按键。
-func (d *Device) Key(code int) {
-	d.send(fmt.Sprintf("uinput -K -d %d -u %d", code, code))
+func (d *Device) Key(code int) error {
+	return d.send(fmt.Sprintf("uinput -K -d %d -u %d", code, code))
 }
 
 // Text 把一段文字送进模拟器。
@@ -379,7 +403,7 @@ func (d *Device) Key(code int) {
 // ASCII）；uitest 这条路是后来才找到的。
 func (d *Device) Text(s string) {
 	for _, cmd := range textCommands(s) {
-		d.send(cmd)
+		_ = d.send(cmd)
 	}
 }
 

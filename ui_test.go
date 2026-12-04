@@ -35,6 +35,14 @@ func parseSample(t *testing.T) uiNode {
 }
 
 // TestParseRect bounds 字符串的各种情形。
+func TestEscapeCtl(t *testing.T) {
+	got := escapeCtl("文本\n\x1b]0;title\x07\u0085\u009b🙂")
+	want := "文本\\x0A\\x1B]0;title\\x07\\x85\\x9B🙂"
+	if got != want {
+		t.Fatalf("escapeCtl = %q，期望 %q", got, want)
+	}
+}
+
 func TestParseRect(t *testing.T) {
 	cases := []struct {
 		in   string

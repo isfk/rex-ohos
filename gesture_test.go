@@ -11,9 +11,9 @@ type fakeTouch struct {
 	events []string
 }
 
-func (f *fakeTouch) TouchDown(x, y int) { f.events = append(f.events, "down") }
-func (f *fakeTouch) TouchMove(x, y int) { f.events = append(f.events, "move") }
-func (f *fakeTouch) TouchUp(x, y int)   { f.events = append(f.events, "up") }
+func (f *fakeTouch) TouchDown(x, y int) error { f.events = append(f.events, "down"); return nil }
+func (f *fakeTouch) TouchMove(x, y int)       { f.events = append(f.events, "move") }
+func (f *fakeTouch) TouchUp(x, y int) error   { f.events = append(f.events, "up"); return nil }
 
 func (f *fakeTouch) String() string {
 	out := ""

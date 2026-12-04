@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const version = "0.1.0"
@@ -87,7 +88,7 @@ func cmdMirror(args []string) int {
 	fs.BoolVar(&o.debug, "debug", false, "输出调试信息")
 	fs.IntVar(&o.fmt, "fmt", 32, "Kitty 图像格式：32=RGBA，24=RGB")
 	fs.StringVar(&o.dump, "dump", "", "把第一帧缩放结果写成 PNG（调试用）")
-	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认 /tmp/rex-ohos.log）")
+	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认创建唯一临时文件）")
 	fs.BoolVar(&o.stats, "stats", false, "每 2 秒打一次帧率与分段耗时")
 	fs.IntVar(&o.dragSpeed, "drag-speed", defaultDragSpeed,
 		"拖动时允许的最大手指速度（设备像素/秒）。过高会惯性滑过头；默认 250")
@@ -219,11 +220,17 @@ func cmdMirror(args []string) int {
 	// 调试日志一律写文件：写终端会推动光标、把画面顶上去，点击坐标就跟着偏。
 	if o.debug || o.stats {
 		path := o.logPath
+		var f *os.File
+		var ferr error
 		if path == "" {
-			path = "/tmp/rex-ohos.log"
+			f, ferr = os.CreateTemp("", "rex-ohos-*.log")
+		} else {
+			f, ferr = os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 		}
-		if f, ferr := os.Create(path); ferr == nil {
+		if ferr == nil {
+			_ = f.Chmod(0600)
 			m.log = f
+			fmt.Fprintf(os.Stderr, "日志文件：%s\n", f.Name())
 			defer f.Close()
 		} else {
 			fmt.Fprintf(os.Stderr, "⚠️  打不开日志 %s：%v\n", path, ferr)
@@ -232,7 +239,6 @@ func cmdMirror(args []string) int {
 	if m.dev != nil {
 		m.dev.Log = m.log
 	}
-	m.rexWatch = rexOK
 	m.logf("rex-ohos 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v，输入通道 %v\n",
 		port, m.srcW, m.srcH, cw, ch, cellSrc, pixelMouse, m.dev != nil)
 
@@ -255,9 +261,7 @@ func cmdMirror(args []string) int {
 	}()
 
 	// 格子尺寸跟踪：窗格被显示 / 字体变了，Rex 报的值都会变
-	if m.rexWatch {
-		go m.watchCellSize()
-	}
+	go m.watchCellSize()
 
 	// stdin 事件循环
 	if !o.noInput {
@@ -284,6 +288,11 @@ type textItem struct {
 // 渲染线程算好之后整块发布，输入线程每次事件只加载一次、用完即弃。
 // 这样不会出现"用旧几何做命中测试、却用新几何换算坐标"的撕裂——窗格
 // 缩放、格子尺寸被 watcher 校正时，这种撕裂是会真实发生的。
+type cellGeometry struct {
+	cw, ch     int
+	pixelMouse bool
+}
+
 type inputMap struct {
 	pixelMouse bool
 	acol, arow int
@@ -340,10 +349,11 @@ type mirror struct {
 	log       *os.File
 	frame     int64
 
-	rexWatch  bool
-	pendingCW atomicInt64
-	pendingCH atomicInt64
-	cellDirty atomicBool
+	pendingGeometry atomic.Pointer[cellGeometry]
+	cellDirty       atomicBool
+	textInFlight    atomicInt64
+	lastFrameAt     time.Time
+	staleWarned     bool
 
 	quit       atomicBool
 	needResize atomicBool
@@ -351,6 +361,9 @@ type mirror struct {
 
 func (m *mirror) run() error {
 	m.resize()
+	if m.lastFrameAt.IsZero() {
+		m.lastFrameAt = time.Now()
+	}
 
 	// 目标帧间隔。注意这里只是"上限"：有新帧就立刻画，不会干等下一个 tick。
 	interval := time.Second / time.Duration(max(1, m.opts.fps))
@@ -372,12 +385,13 @@ func (m *mirror) run() error {
 			return nil
 		}
 		if m.cellDirty.Swap(false) {
-			// 窗格被显示后 Rex 才会报真实格子像素，换掉后必须重新适配，
-			// 否则图片会被终端按新格子二次缩放，看起来就是"垂直拉伸"。
-			m.cw.Store(m.pendingCW.Load())
-			m.ch.Store(m.pendingCH.Load())
-			m.resize()
-			m.last = ^uint32(0)
+			if g := m.pendingGeometry.Load(); g != nil {
+				m.cw.Store(int64(g.cw))
+				m.ch.Store(int64(g.ch))
+				m.pixelMouse = g.pixelMouse
+				m.resize()
+				m.last = ^uint32(0)
+			}
 		}
 		if m.needResize.Swap(false) {
 			m.resize()
@@ -389,8 +403,15 @@ func (m *mirror) run() error {
 			time.Sleep(4 * time.Millisecond)
 			continue
 		}
+		if (hdr.Ready == 0 || hdr.Seq == m.last) && !m.lastFrameAt.IsZero() && time.Since(m.lastFrameAt) > 5*time.Second && !m.staleWarned {
+			m.logf("[frame] 超过 5 秒没有新帧，设备可能已断开\n")
+			m.staleWarned = true
+		}
+		if hdr.Ready == 0 {
+			time.Sleep(4 * time.Millisecond)
+			continue
+		}
 		if hdr.Seq == m.last {
-			// 画面没变，小睡一下再看。0.5ms 让延迟足够低又不烧 CPU。
 			time.Sleep(500 * time.Microsecond)
 			continue
 		}
@@ -423,6 +444,8 @@ func (m *mirror) run() error {
 		if !ok {
 			continue
 		}
+		m.lastFrameAt = time.Now()
+		m.staleWarned = false
 		start := time.Now()
 		sc0 := start
 		if m.img == nil {
@@ -473,11 +496,17 @@ func (m *mirror) run() error {
 
 // releaseTouch 退出前把还按着的手指抬起来，免得模拟器一直停在按下状态。
 func (m *mirror) releaseTouch() {
-	if m.dev == nil || !m.pressed.Swap(false) {
+	if m.dev == nil || !m.pressed.Load() {
 		return
 	}
 	rx, ry := m.dev.LastTouch()
-	m.dev.TouchUp(rx, ry)
+	if m.dev.TouchUp(rx, ry) == nil {
+		m.pressed.Store(false)
+		return
+	}
+	if m.dev.TouchUp(rx, ry) == nil {
+		m.pressed.Store(false)
+	}
 }
 
 // watchCellSize 定期回问 Rex 真实的格子像素尺寸。
@@ -486,38 +515,23 @@ func (m *mirror) releaseTouch() {
 // 出现在屏幕上，才变成真实值（实测 14x32）。启动时窗格常常还是"隐藏"的，
 // 所以必须持续校正，不能只问一次。
 func (m *mirror) watchCellSize() {
+	backoff := time.Second
 	for !m.quit.Load() {
-		time.Sleep(3 * time.Second)
-		if m.quit.Load() {
-			return
+		cw, ch, pixelMouse, ok := rexGeometry()
+		if ok && cw > 0 && ch > 0 {
+			g := &cellGeometry{cw: cw, ch: ch, pixelMouse: pixelMouse}
+			prev := m.pendingGeometry.Load()
+			if prev == nil || *prev != *g {
+				m.pendingGeometry.Store(g)
+				m.cellDirty.Store(true)
+			}
+			time.Sleep(time.Second)
+			backoff = time.Second
+		} else {
+			time.Sleep(backoff)
+			backoff = min(backoff*2, 8*time.Second)
 		}
-		cw, ch, _, ok := rexGeometry()
-		if !ok || cw <= 0 || ch <= 0 {
-			continue
-		}
-		if cw == m.pendingOrCurrentCW() && ch == m.pendingOrCurrentCH() {
-			continue
-		}
-		m.logf("[cell] 格子尺寸变化 %dx%d -> %dx%d\n",
-			m.pendingOrCurrentCW(), m.pendingOrCurrentCH(), cw, ch)
-		m.pendingCW.Store(int64(cw))
-		m.pendingCH.Store(int64(ch))
-		m.cellDirty.Store(true)
 	}
-}
-
-func (m *mirror) pendingOrCurrentCW() int {
-	if v := m.pendingCW.Load(); v > 0 {
-		return int(v)
-	}
-	return int(m.cw.Load())
-}
-
-func (m *mirror) pendingOrCurrentCH() int {
-	if v := m.pendingCH.Load(); v > 0 {
-		return int(v)
-	}
-	return int(m.ch.Load())
 }
 
 // fitCells 算出让源图等比铺满窗格所需的格子数。
@@ -631,7 +645,11 @@ func (m *mirror) readInput() {
 }
 
 func (m *mirror) handle(ev Event) {
-	m.logf("[ev] %s\n", ev)
+	if ev.Kind == EvText {
+		m.logf("[ev] text(%d 字)\n", utf8.RuneCountInString(ev.Text))
+	} else {
+		m.logf("[ev] %s\n", ev)
+	}
 	if ev.Kind == EvQuit {
 		m.quit.Store(true)
 		return
@@ -688,9 +706,9 @@ func (m *mirror) handle(ev Event) {
 
 // touchSink 是手势能产生的三类触摸动作，入参都是**设备坐标**。
 type touchSink interface {
-	TouchDown(rx, ry int)
+	TouchDown(rx, ry int) error
 	TouchMove(rx, ry int)
-	TouchUp(rx, ry int)
+	TouchUp(rx, ry int) error
 }
 
 // applyGesture 把鼠标事件翻译成触摸指令。
@@ -703,11 +721,16 @@ func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
 		if ev.Btn != 0 {
 			return
 		}
-		if m.pressed.Swap(true) {
+		if m.pressed.Load() {
 			// 上一个手势没收到 up 就先补上，避免叠两根手指
-			sink.TouchUp(x, y)
+			if sink.TouchUp(x, y) != nil {
+				return
+			}
+			m.pressed.Store(false)
 		}
-		sink.TouchDown(x, y)
+		if sink.TouchDown(x, y) == nil {
+			m.pressed.Store(true)
+		}
 	case EvMove:
 		if !m.pressed.Load() {
 			return
@@ -718,10 +741,12 @@ func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
 			// 右键松手不能把左键拖动结束掉
 			return
 		}
-		if !m.pressed.Swap(false) {
+		if !m.pressed.Load() {
 			return
 		}
-		sink.TouchUp(x, y)
+		if sink.TouchUp(x, y) == nil {
+			m.pressed.Store(false)
+		}
 	case EvWheel:
 		// 滚轮是独立的滑动手势，由 handle 单独处理
 	}
@@ -822,6 +847,7 @@ func (m *mirror) publishTextLocked() {
 	}
 	batch := m.textBuf.String()
 	m.textBuf.Reset()
+	m.textInFlight.v.Add(1)
 	m.textCh <- textItem{text: batch}
 }
 
@@ -830,6 +856,7 @@ func (m *mirror) sendKey(code int) {
 	m.textMu.Lock()
 	defer m.textMu.Unlock()
 	m.publishTextLocked()
+	m.textInFlight.v.Add(1)
 	m.textCh <- textItem{key: code}
 }
 
@@ -840,7 +867,7 @@ func (m *mirror) drainText(timeout time.Duration) {
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if len(m.textCh) == 0 {
+		if len(m.textCh) == 0 && m.textInFlight.Load() == 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -851,14 +878,16 @@ func (m *mirror) drainText(timeout time.Duration) {
 func (m *mirror) textWorker() {
 	for it := range m.textCh {
 		if m.dev == nil {
+			m.textInFlight.v.Add(-1)
 			continue
 		}
 		if it.text != "" {
 			m.dev.Text(it.text)
 		}
 		if it.key != 0 {
-			m.dev.Key(it.key)
+			_ = m.dev.Key(it.key)
 		}
+		m.textInFlight.v.Add(-1)
 	}
 }
 
