@@ -87,3 +87,40 @@ func TestScaleAlphaOpaque(t *testing.T) {
 		}
 	}
 }
+
+// TestBilinearNoExtrapolation 放大时不能向源图外面做外推。
+//
+// 回归：早先把采样索引夹到最后一行/列后仍用原始小数部分算权重，
+// fy/fx 可能大于 1，等于线性外推到图像之外，边缘颜色会异常。
+func TestBilinearNoExtrapolation(t *testing.T) {
+	// 2×2：左上 0，其余 200
+	src := make([]byte, 2*2*4)
+	for i := 0; i < len(src); i += 4 {
+		src[i], src[i+1], src[i+2], src[i+3] = 200, 200, 200, 255
+	}
+	src[0], src[1], src[2] = 0, 0, 0 // 左上角黑
+
+	img := newImage(8, 8)
+	if err := Scale(src, 2, 2, img); err != nil {
+		t.Fatal(err)
+	}
+	for y := 0; y < img.H; y++ {
+		for x := 0; x < img.W; x++ {
+			p := (y*img.W + x) * 4
+			for c := 0; c < 3; c++ {
+				v := int(img.Pix[p+c])
+				if v < 0 || v > 200 {
+					t.Fatalf("像素(%d,%d) 通道%d = %d，超出源图取值范围 [0,200]（外推了）", x, y, c, v)
+				}
+			}
+		}
+	}
+	// 左上角应该还是黑的，右下角还是 200
+	if img.Pix[0] > 10 {
+		t.Fatalf("左上角应接近 0，实际 %d", img.Pix[0])
+	}
+	last := (7*img.W + 7) * 4
+	if img.Pix[last] != 200 {
+		t.Fatalf("右下角应为 200，实际 %d", img.Pix[last])
+	}
+}

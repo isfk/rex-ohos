@@ -8,6 +8,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 )
@@ -165,25 +166,38 @@ func boxScaleRowsWith(src []byte, sw int, x0, x1 []int, ys []span, dst *Image, l
 	}
 }
 
+// clamp01 把权重夹在 [0,1]，避免越界外推。
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
 // bilinearScale 做双线性放大。
 func bilinearScale(src []byte, sw, sh int, xs, ys []span, dst *Image) {
 	for dy := range dst.H {
-		syf := float64(ys[dy].start) / 65536.0
+		// 先把连续采样坐标夹进 [0, sh-1]，再算权重。否则最后一行/列的
+		// fy 会大于 1，等于向源图外面做线性外推，边缘颜色会异常。
+		syf := math.Min(math.Max(float64(ys[dy].start)/65536.0, 0), float64(sh-1))
 		sy := int(syf)
 		if sy > sh-2 {
 			sy = max(sh-2, 0)
 		}
-		fy := syf - float64(sy)
+		fy := clamp01(syf - float64(sy))
 		row0 := sy * sw * 4
 		row1 := min(sy+1, sh-1) * sw * 4
 		out := dst.Pix[dy*dst.W*4:]
 		for dx := range dst.W {
-			sxf := float64(xs[dx].start) / 65536.0
+			sxf := math.Min(math.Max(float64(xs[dx].start)/65536.0, 0), float64(sw-1))
 			sx := int(sxf)
 			if sx > sw-2 {
 				sx = max(sw-2, 0)
 			}
-			fx := sxf - float64(sx)
+			fx := clamp01(sxf - float64(sx))
 			sx1 := min(sx+1, sw-1)
 			for c := range 3 {
 				p00 := float64(src[row0+sx*4+c])

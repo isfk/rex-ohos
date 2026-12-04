@@ -380,13 +380,24 @@ func cmdClick(args []string) int {
 			fmt.Fprintf(os.Stderr, "❌ 没找到匹配的控件（id=%q text=%q）\n", *id, *text)
 			return 1
 		}
-		// 取第一个有有效 bounds 的，界面上通常第一个就是最外层那个
-		var picked *uiNode
+		// 优先取"可点击"的节点：按文本匹配很容易同时命中父容器和按钮，
+		// 直接取第一个会点到容器上（容器点了没反应）。
+		var picked, fallback *uiNode
 		for _, h := range hits {
-			if r, ok := parseRect(h.Attr.Bounds); ok && r.valid() {
+			r, ok := parseRect(h.Attr.Bounds)
+			if !ok || !r.valid() {
+				continue
+			}
+			if fallback == nil {
+				fallback = h
+			}
+			if h.Attr.Clickable == "true" {
 				picked = h
 				break
 			}
+		}
+		if picked == nil {
+			picked = fallback
 		}
 		if picked == nil {
 			fmt.Fprintf(os.Stderr, "❌ 匹配到 %d 个控件，但都没有有效坐标\n", len(hits))
@@ -401,8 +412,16 @@ func cmdClick(args []string) int {
 			fmt.Fprintln(os.Stderr, "用法：rex-ohos click --id <控件id> | --text <文本> | <x> <y>")
 			return 1
 		}
-		x, _ = strconv.Atoi(pos[0])
-		y, _ = strconv.Atoi(pos[1])
+		x, errX := strconv.Atoi(pos[0])
+		y, errY := strconv.Atoi(pos[1])
+		if errX != nil || errY != nil {
+			fmt.Fprintf(os.Stderr, "❌ 坐标不是整数：%q %q\n", pos[0], pos[1])
+			return 1
+		}
+		if x < 0 || y < 0 {
+			fmt.Fprintf(os.Stderr, "❌ 坐标不能为负：(%d,%d)\n", x, y)
+			return 1
+		}
 	}
 
 	var cmd string

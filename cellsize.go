@@ -14,6 +14,7 @@ package main
 // 和格子之间精确换算。
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -140,10 +141,17 @@ func rexGeometry() (cw, ch int, pixelMouse, ok bool) {
 }
 
 func rexCall(rexBin, blockID, method string) ([]byte, error) {
-	cmd := exec.Command(rexBin, "block", "call", "-b", blockID, method)
-	cmd.WaitDelay = 3 * time.Second
+	// 必须带 context：WaitDelay 对"没退出又没 context"的进程不设期限，
+	// Rex 一卡住，启动探测或 watcher 就会永久停在这一步。
+	ctx, cancel := context.WithTimeout(context.Background(), rexCallTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, rexBin, "block", "call", "-b", blockID, method)
+	cmd.WaitDelay = 2 * time.Second
 	return cmd.Output()
 }
+
+// rexCallTimeout 是单次 Rex 查询的上限。
+const rexCallTimeout = 5 * time.Second
 
 func fileExists(p string) bool {
 	_, err := os.Stat(p)

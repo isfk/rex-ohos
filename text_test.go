@@ -6,8 +6,11 @@ package main
 //	非 ASCII → uitest uiInput text （慢，约 950ms，但能吃中文）
 
 import (
+	"bytes"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestTextCommandsSplitByKind(t *testing.T) {
@@ -88,5 +91,71 @@ func TestTextCommandsChineseNoSplitRune(t *testing.T) {
 	}
 	if back.String() != long {
 		t.Fatal("中文切段后拼回来和原文不一致")
+	}
+}
+
+// syncBuf 是并发安全的日志收集器：textWorker 在另一个协程里写。
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// TestTextBatchingFlushes 连打几个字符后必须真的下发。
+//
+// 回归：定时器曾经用 Reset 复用旧闭包，而闭包捕获的是旧代际号，
+// 触发时 `gen != textGen` 直接 return，文字永久卡在缓冲区。
+func TestTextBatchingFlushes(t *testing.T) {
+	var buf syncBuf
+	m := &mirror{dev: &Device{DryRun: true, Log: &buf}}
+	m.textCh = make(chan textItem, 8)
+	go m.textWorker()
+
+	m.queueText("a")
+	m.queueText("b")
+	m.queueText("c")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), "'abc'") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("连打三个字符后文字没有下发，日志内容：%q", buf.String())
+}
+
+// TestTextThenKeyOrder 按键必须排在它前面那批文字之后。
+func TestTextThenKeyOrder(t *testing.T) {
+	var buf syncBuf
+	m := &mirror{dev: &Device{DryRun: true, Log: &buf}}
+	m.textCh = make(chan textItem, 8)
+	go m.textWorker()
+
+	m.queueText("hi")
+	m.sendKey(2054) // Enter
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), "2054") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := buf.String()
+	iText := strings.Index(out, "'hi'")
+	iKey := strings.Index(out, "2054")
+	if iText < 0 || iKey < 0 || iText > iKey {
+		t.Fatalf("顺序不对，日志：%q", out)
 	}
 }

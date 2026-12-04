@@ -200,19 +200,21 @@ func cmdMirror(args []string) int {
 	}
 
 	m := &mirror{
-		src:        src,
-		kw:         kw,
-		dev:        dev,
-		opts:       o,
-		last:       ^uint32(0),
-		img:        nil,
-		srcW:       int(hdr.Width),
-		srcH:       int(hdr.Height),
-		cw:         cw,
-		ch:         ch,
+		src:  src,
+		kw:   kw,
+		dev:  dev,
+		opts: o,
+		last: ^uint32(0),
+		img:  nil,
+		srcW: int(hdr.Width),
+		srcH: int(hdr.Height),
+
 		pixelMouse: pixelMouse,
 		hidpi:      max(1, min(o.hidpi, 4)),
 	}
+	// 格子尺寸用原子值保存：watcher 和主循环都会读写
+	m.cw.Store(int64(cw))
+	m.ch.Store(int64(ch))
 
 	// 调试日志一律写文件：写终端会推动光标、把画面顶上去，点击坐标就跟着偏。
 	if o.debug || o.stats {
@@ -315,8 +317,8 @@ type mirror struct {
 	arow       int
 	termCols   int
 	termRows   int
-	cw         int                      // 单格像素宽（真实设备像素，不是"点"）
-	ch         int                      // 单格像素高
+	cw         atomicInt64              // 单格像素宽（真实设备像素，不是"点"）
+	ch         atomicInt64              // 单格像素高；watcher 与主循环都会碰，必须原子
 	pixelMouse bool                     // 鼠标事件带的是像素坐标还是格子坐标
 	hidpi      int                      // 超采样倍数：绘制用 N 倍像素，占位仍是 ncols×nrows 格
 	pressed    atomicBool               // 当前是否按着（主循环和输入线程都会碰）
@@ -372,8 +374,8 @@ func (m *mirror) run() error {
 		if m.cellDirty.Swap(false) {
 			// 窗格被显示后 Rex 才会报真实格子像素，换掉后必须重新适配，
 			// 否则图片会被终端按新格子二次缩放，看起来就是"垂直拉伸"。
-			m.cw = int(m.pendingCW.Load())
-			m.ch = int(m.pendingCH.Load())
+			m.cw.Store(m.pendingCW.Load())
+			m.ch.Store(m.pendingCH.Load())
 			m.resize()
 			m.last = ^uint32(0)
 		}
@@ -508,14 +510,14 @@ func (m *mirror) pendingOrCurrentCW() int {
 	if v := m.pendingCW.Load(); v > 0 {
 		return int(v)
 	}
-	return m.cw
+	return int(m.cw.Load())
 }
 
 func (m *mirror) pendingOrCurrentCH() int {
 	if v := m.pendingCH.Load(); v > 0 {
 		return int(v)
 	}
-	return m.ch
+	return int(m.ch.Load())
 }
 
 // fitCells 算出让源图等比铺满窗格所需的格子数。
@@ -554,7 +556,7 @@ func (m *mirror) resize() {
 		return
 	}
 
-	cw, ch := m.cw, m.ch
+	cw, ch := int(m.cw.Load()), int(m.ch.Load())
 	if cw <= 0 || ch <= 0 {
 		cw, ch = 8, 16
 	}
@@ -782,11 +784,13 @@ func (m *mirror) queueText(s string) {
 	m.textBuf.WriteString(s)
 	m.textGen++
 	gen := m.textGen
-	if m.textTimer == nil {
-		m.textTimer = time.AfterFunc(40*time.Millisecond, func() { m.flushTextGen(gen) })
-	} else {
-		m.textTimer.Reset(40 * time.Millisecond)
+	// 必须 Stop 旧的再新建：AfterFunc 的回调闭包捕获的是创建时的 gen，
+	// 直接 Reset 会让回调永远带着旧代际，触发时代际不匹配就静默返回，
+	// 文字会一直卡在缓冲区里发不出去。
+	if m.textTimer != nil {
+		m.textTimer.Stop()
 	}
+	m.textTimer = time.AfterFunc(40*time.Millisecond, func() { m.flushTextGen(gen) })
 }
 
 // flushText 立刻把攒下的文字投进队列（退出前兜底用）。

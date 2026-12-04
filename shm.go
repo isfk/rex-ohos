@@ -33,6 +33,8 @@ const (
 	hmfrMagic  = 0x52464D48 // "HMFR"
 	shmHeader  = 44
 	shmNameFmt = "/emu-shm-frame-%d"
+	// maxFrameBytes 限制单帧上限，防止损坏的帧头触发超大内存分配。
+	maxFrameBytes = 64 << 20
 )
 
 // Header 是共享内存里的帧头。
@@ -61,6 +63,17 @@ func parseHeader(b []byte) (Header, error) {
 	}
 	if h.Magic != hmfrMagic {
 		return h, fmt.Errorf("魔数不对：0x%08x，期望 0x%08x（HMFR）", h.Magic, hmfrMagic)
+	}
+	// 尺寸和 payload 必须自洽，否则后面按 payload 分配内存会被坏数据坑
+	if h.Width == 0 || h.Height == 0 {
+		return h, fmt.Errorf("帧尺寸非法：%dx%d", h.Width, h.Height)
+	}
+	want := uint64(h.Width) * uint64(h.Height) * 4
+	if want > maxFrameBytes {
+		return h, fmt.Errorf("帧太大：%dx%d（%d 字节）", h.Width, h.Height, want)
+	}
+	if uint64(h.Payload) != want {
+		return h, fmt.Errorf("payload 与尺寸不符：%d ≠ %dx%dx4=%d", h.Payload, h.Width, h.Height, want)
 	}
 	return h, nil
 }
