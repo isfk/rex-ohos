@@ -114,3 +114,35 @@ func TestGestureRecoversFromMissedUp(t *testing.T) {
 		t.Fatalf("漏 up 后产生了 %s，期望 %v", f, want)
 	}
 }
+
+// TestToStreamClampsOutOfBounds 手势进行中越界要夹到边缘。
+//
+// 这是为了让 down/move/up 严格配对：拖出图像后再松手，如果 up 被当成
+// 越界丢掉，模拟器那边的手指就永远按着了。
+func TestToStreamClampsOutOfBounds(t *testing.T) {
+	m := &mirror{
+		pixelMouse: true,
+		imgOffX:    100,
+		imgOffY:    50,
+		imgW:       200,
+		imgH:       400,
+		srcW:       900,
+		srcH:       1978,
+		img:        newImage(200, 400),
+	}
+
+	// 图像左边界之外：夹到 px=0
+	x, y, ok := m.toStreamAt(10, 100, true)
+	if !ok || x != 0 || y < 0 {
+		t.Fatalf("左侧越界夹边失败：(%d,%d) ok=%v", x, y, ok)
+	}
+	// 图像右边界之外：夹到 px=imgW-1
+	x, _, ok = m.toStreamAt(9999, 100, true)
+	if !ok || x != (m.imgW-1)*m.srcW/m.imgW {
+		t.Fatalf("右侧越界夹边失败：x=%d ok=%v", x, ok)
+	}
+	// 不夹边时必须老老实实返回 false
+	if _, _, ok := m.toStreamAt(10, 100, false); ok {
+		t.Fatal("不夹边时应判越界")
+	}
+}

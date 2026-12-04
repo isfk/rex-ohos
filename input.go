@@ -152,9 +152,11 @@ func (p *InputParser) parseCSI() (Event, int, bool) {
 		return Event{}, n, true
 	}
 
-	// 导航键
-	if code, ok := csiKeys[body]; ok {
-		return Event{Kind: EvKey, Code: code}, n, true
+	// 导航键：ESC [ A/B/C/D/H/F —— 没有参数部分，末尾字节就是键
+	if body == "" {
+		if code, ok := csiKeys[final]; ok {
+			return Event{Kind: EvKey, Code: code}, n, true
+		}
 	}
 	if final == '~' {
 		if code, ok := tildeKeys[body]; ok {
@@ -229,9 +231,11 @@ const (
 	keyMoveEnd  = 2082
 )
 
-var csiKeys = map[string]int{
-	"A": keyUp, "B": keyDown, "C": keyRight, "D": keyLeft,
-	"H": keyMoveHome, "F": keyMoveEnd,
+// csiKeys 按 CSI 的末尾字节索引。
+// 注意：ESC [ A 这种形式没有参数部分，查表必须用 final 而不是 body。
+var csiKeys = map[byte]int{
+	'A': keyUp, 'B': keyDown, 'C': keyRight, 'D': keyLeft,
+	'H': keyMoveHome, 'F': keyMoveEnd,
 }
 
 var ss3Keys = map[byte]int{

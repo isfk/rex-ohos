@@ -1,3 +1,5 @@
+//go:build darwin
+
 package main
 
 // rex-ohos —— 把 HarmonyOS 模拟器的画面与操作，塞进 Rex 的一个窗格。
@@ -383,6 +385,11 @@ func (m *mirror) run() error {
 		}
 		start := time.Now()
 		sc0 := start
+		if m.img == nil {
+			// 窗格还没拿到有效尺寸（cols/rows 为 0），resize 提前返回、
+			// img 仍为 nil，这里必须跳过，否则 Scale 里解引用直接 panic。
+			continue
+		}
 		if err := Scale(px, m.srcW, m.srcH, m.img); err != nil {
 			continue
 		}
@@ -428,7 +435,8 @@ func (m *mirror) run() error {
 func (m *mirror) releaseTouch() {
 	if m.dev != nil && m.pressed {
 		m.pressed = false
-		m.dev.TouchUp(m.dev.lastX, m.dev.lastY)
+		// lastX/lastY 已经是设备坐标，不能再走会换算一次的那个入口
+		m.dev.TouchUpRaw(m.dev.lastX, m.dev.lastY)
 	}
 }
 
@@ -586,7 +594,12 @@ func (m *mirror) handle(ev Event) {
 	}
 	x, y, ok := m.toStream(ev.Col, ev.Row)
 	if !ok {
-		return
+		// 手势进行中越界不能直接丢事件：拖出图像再松手的话，up 会被丢弃，
+		// 模拟器那边的手指就永远按着不放了。夹到图像边缘继续走完手势。
+		if !m.pressed {
+			return
+		}
+		x, y, _ = m.toStreamAt(ev.Col, ev.Row, true)
 	}
 	if ev.Kind == EvWheel {
 		// 一格滚轮滚动 1/16 屏高。累积合并由 Device.Scroll 负责，
@@ -659,6 +672,10 @@ func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
 		}
 		sink.TouchMove(x, y)
 	case EvUp:
+		if ev.Btn != 0 {
+			// 右键松手不能把左键拖动结束掉
+			return
+		}
 		if !m.pressed {
 			return
 		}
@@ -675,13 +692,22 @@ func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
 //   - pixelMouse：事件带的是设备像素，直接减图像偏移即可，精度 1 像素
 //   - 否则：事件带的是格子序号（1 起），取格子中心，精度一格
 func (m *mirror) toStream(col, row int) (int, int, bool) {
+	return m.toStreamAt(col, row, false)
+}
+
+// toStreamAt 是 toStream 的实现。clamp=true 时把越界坐标夹到图像边缘，
+// 用于手势进行中的事件（保证 down/move/up 严格配对）。
+func (m *mirror) toStreamAt(col, row int, clamp bool) (int, int, bool) {
 	if m.imgW <= 0 || m.imgH <= 0 || m.img == nil {
 		return 0, 0, false
 	}
 	if m.pixelMouse {
 		px := col - 1 - m.imgOffX
 		py := row - 1 - m.imgOffY
-		if px < 0 || py < 0 || px >= m.imgW || py >= m.imgH {
+		if clamp {
+			px = min(max(px, 0), m.imgW-1)
+			py = min(max(py, 0), m.imgH-1)
+		} else if px < 0 || py < 0 || px >= m.imgW || py >= m.imgH {
 			return 0, 0, false
 		}
 		return px * m.srcW / m.imgW, py * m.srcH / m.imgH, true
@@ -691,7 +717,10 @@ func (m *mirror) toStream(col, row int) (int, int, bool) {
 	}
 	rc := col - m.acol
 	rr := row - m.arow
-	if rc < 0 || rr < 0 || rc >= m.imgCols || rr >= m.imgRows {
+	if clamp {
+		rc = min(max(rc, 0), m.imgCols-1)
+		rr = min(max(rr, 0), m.imgRows-1)
+	} else if rc < 0 || rr < 0 || rc >= m.imgCols || rr >= m.imgRows {
 		return 0, 0, false
 	}
 	x := (2*rc + 1) * m.srcW / (2 * m.imgCols)

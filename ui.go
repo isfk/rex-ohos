@@ -72,6 +72,10 @@ var valueFlags = map[string]bool{
 	"-id": true, "--id": true,
 	"-text": true, "--text": true,
 	"-o": true, "--o": true,
+	"-d": true, "--d": true,
+	"-t": true, "--t": true,
+	"-a": true, "--a": true,
+	"-timeout": true, "--timeout": true,
 }
 
 // splitArgs 把开关和位置参数分开。
@@ -81,6 +85,11 @@ var valueFlags = map[string]bool{
 func splitArgs(args []string) (flags, pos []string) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			// 标准分隔符：后面全部当字面量（比如 text -- -hello）
+			pos = append(pos, args[i+1:]...)
+			return
+		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
 			pos = append(pos, a)
 			continue

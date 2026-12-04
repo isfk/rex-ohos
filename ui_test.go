@@ -137,6 +137,10 @@ func TestSplitArgs(t *testing.T) {
 		{"等号形式", []string{"--id=todo.input", "extra"}, []string{"--id=todo.input"}, []string{"extra"}},
 		{"纯文本", []string{"hello", "world"}, nil, []string{"hello", "world"}},
 		{"单个横杠算位置参数", []string{"-"}, nil, []string{"-"}},
+		{"swipe 的 -d 带值", []string{"up", "-d", "200"}, []string{"-d", "200"}, []string{"up"}},
+		{"launch 的 -a 带值", []string{"com.demo", "-a", "Entry"}, []string{"-a", "Entry"}, []string{"com.demo"}},
+		{"wait 的 -timeout 带值", []string{"-timeout", "5s"}, []string{"-timeout", "5s"}, nil},
+		{"双横杠后面全是位置参数", []string{"--", "-hello", "-world"}, nil, []string{"-hello", "-world"}},
 	}
 	for _, c := range cases {
 		flags, pos := splitArgs(c.in)

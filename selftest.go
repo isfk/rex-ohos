@@ -1,3 +1,5 @@
+//go:build darwin
+
 package main
 
 // selftest.go —— 自检：用同一套 Kitty 编码画一张已知图案。

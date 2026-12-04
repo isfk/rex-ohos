@@ -244,10 +244,16 @@ func cmdWait(args []string) int {
 		return 1
 	}
 
+	if *timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "❌ --timeout 必须大于 0")
+		return 1
+	}
+
 	start := time.Now()
 	for {
-		found, desc := waitProbe(p, *id, *text)
-		if found != *gone { // gone=false 时要 found；gone=true 时要 !found
+		found, desc, perr := waitProbe(p, *id, *text)
+		// 采样失败不算"控件消失"：继续等，直到超时
+		if perr == nil && found != *gone { // gone=false 时要 found；gone=true 时要 !found
 			fmt.Printf("✅ %.1fs 达成：%s\n", time.Since(start).Seconds(), desc)
 			return 0
 		}
@@ -256,7 +262,12 @@ func cmdWait(args []string) int {
 			if *gone {
 				want = "消失"
 			}
-			fmt.Fprintf(os.Stderr, "❌ 超时 %v，仍未等到控件%s（id=%q text=%q）\n", *timeout, want, *id, *text)
+			msg := ""
+			if perr != nil {
+				msg = fmt.Sprintf("；最后一次采样失败：%v", perr)
+			}
+			fmt.Fprintf(os.Stderr, "❌ 超时 %v，仍未等到控件%s（id=%q text=%q）%s\n",
+				*timeout, want, *id, *text, msg)
 			return 1
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -264,18 +275,21 @@ func cmdWait(args []string) int {
 }
 
 // waitProbe 抓一次控件树，判断目标是否存在。
-func waitProbe(port int, id, text string) (found bool, desc string) {
+//
+// 采样失败必须单独用 error 表达，不能返回 found=false —— 否则
+// `wait --gone` 会把"设备断开"当成"控件已消失"，直接假成功。
+func waitProbe(port int, id, text string) (found bool, desc string, err error) {
 	data, err := fetchLayout(port)
 	if err != nil {
-		return false, err.Error()
+		return false, "", err
 	}
 	var root uiNode
 	if err := json.Unmarshal(data, &root); err != nil {
-		return false, "控件树解析失败"
+		return false, "", fmt.Errorf("控件树解析失败：%w", err)
 	}
 	hits := findNodes(&root, id, text)
 	if len(hits) == 0 {
-		return false, "未出现"
+		return false, "未出现", nil
 	}
 	n := hits[0]
 	desc = n.Attr.Type
@@ -285,5 +299,5 @@ func waitProbe(port int, id, text string) (found bool, desc string) {
 	if n.Attr.Text != "" {
 		desc += fmt.Sprintf(" %q", n.Attr.Text)
 	}
-	return true, desc
+	return true, desc, nil
 }

@@ -267,12 +267,22 @@ func (d *Device) waitMoves() {
 	}
 }
 
-// TouchUp 抬起。
+// TouchUp 抬起（入参是流坐标，内部换算成设备坐标）。
 func (d *Device) TouchUp(x, y int) {
-	d.waitMoves()
 	rx, ry := d.StreamToReal(x, y)
+	d.TouchUpRaw(rx, ry)
+}
+
+// TouchUpRaw 用**设备坐标**抬手。
+//
+// 退出时的兜底抬手拿的是已经换算过的 lastX/lastY，必须走这个入口，
+// 否则会被 StreamToReal 再乘一次比例，抬手位置就偏了。
+func (d *Device) TouchUpRaw(rx, ry int) {
+	d.waitMoves()
 	d.send(fmt.Sprintf("uinput -T -u %d %d", rx, ry))
+	d.moveMu.Lock()
 	d.lastX, d.lastY = rx, ry
+	d.moveMu.Unlock()
 }
 
 const (
