@@ -90,7 +90,7 @@ func cmdMirror(args []string) int {
 	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认 /tmp/rex-ohos.log）")
 	fs.BoolVar(&o.stats, "stats", false, "每 2 秒打一次帧率与分段耗时")
 	fs.IntVar(&o.dragSpeed, "drag-speed", defaultDragSpeed,
-		"拖动时允许的最大手指速度（设备像素/秒）。过高会惯性滑过头；默认 500")
+		"拖动时允许的最大手指速度（设备像素/秒）。过高会惯性滑过头；默认 250")
 	fs.IntVar(&o.hidpi, "hidpi", 1,
 		"超采样倍数：图像按 N 倍像素绘制，由终端缩小。2 更清晰但翻倍开销")
 	fs.IntVar(&o.scrollStep, "scroll-step", defaultScrollStep,

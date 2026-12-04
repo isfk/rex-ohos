@@ -12,6 +12,7 @@ package main
 // 长驻 `hdc shell` 的方案已验证不可行，见 send 的注释。
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -135,8 +136,10 @@ func (d *Device) probeResolution() error {
 
 // hdcOnce 跑一条一次性 hdc 命令。
 func (d *Device) hdcOnce(shellCmd string) (string, error) {
-	cmd := exec.Command(d.HDCPath, "-t", fmt.Sprintf("127.0.0.1:%d", d.Port), "shell", shellCmd)
-	cmd.WaitDelay = 3 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), hdcTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, d.HDCPath, "-t", fmt.Sprintf("127.0.0.1:%d", d.Port), "shell", shellCmd)
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return "", err
@@ -159,8 +162,12 @@ func (d *Device) send(cmdline string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	cmd := exec.Command(d.HDCPath, "-t", fmt.Sprintf("127.0.0.1:%d", d.Port), "shell", cmdline)
-	cmd.WaitDelay = 5 * time.Second
+	// 一定要带 context：WaitDelay 对"还没退出又没有 context"的进程不设任何
+	// 期限，hdc 一卡住就会长时间占着 mu，输入和退出跟着一起挂起。
+	ctx, cancel := context.WithTimeout(context.Background(), hdcTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, d.HDCPath, "-t", fmt.Sprintf("127.0.0.1:%d", d.Port), "shell", cmdline)
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if d.Log != nil {
 		fmt.Fprintf(d.Log, "[hdc] %s -> %s", cmdline, strings.TrimSpace(string(out)))

@@ -15,6 +15,7 @@ package main
 // 底层是设备自带的 snapshot_display 和 uitest dumpLayout。
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -27,10 +28,19 @@ import (
 	"time"
 )
 
-const (
-	uiDevicePath   = "/data/local/tmp/rex-ohos-ui.json"
-	shotDevicePath = "/data/local/tmp/rex-ohos-shot.jpeg"
-)
+// hdcTimeout 是单条设备命令的执行上限。
+//
+// exec.Cmd.WaitDelay 只对"已经有 context 或进程已退出"的情况生效，
+// 对无 context 且卡住的子进程完全不设期限——hdc 卡住时输入和退出会一起挂起。
+const hdcTimeout = 15 * time.Second
+
+// uniqueDevicePath 生成一次性的设备端路径。
+//
+// 早先截图和控件树用固定文件名，两个并发请求（或多台设备）会互相覆盖，
+// 甚至读到上一次的结果。
+func uniqueDevicePath(prefix, ext string) string {
+	return fmt.Sprintf("/data/local/tmp/rex-ohos-%s-%d-%d%s", prefix, os.Getpid(), time.Now().UnixNano(), ext)
+}
 
 // --- hdc 基础封装 ---
 
@@ -42,8 +52,10 @@ func hdcRun(port int, shellCmd string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.Command(hdc, "-t", hdcAddr(port), "shell", shellCmd)
-	cmd.WaitDelay = 10 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), hdcTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, hdc, "-t", hdcAddr(port), "shell", shellCmd)
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return "", err
@@ -57,8 +69,10 @@ func hdcRecv(port int, remote, local string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(hdc, "-t", hdcAddr(port), "file", "recv", remote, local)
-	cmd.WaitDelay = 10 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), hdcTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, hdc, "-t", hdcAddr(port), "file", "recv", remote, local)
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("取回 %s 失败：%v（%s）", remote, err, strings.TrimSpace(string(out)))
@@ -141,12 +155,20 @@ func cmdShot(args []string) int {
 		abs = target
 	}
 
-	if outStr, err := hdcRun(p, "snapshot_display -f "+shotDevicePath); err != nil {
+	remote := uniqueDevicePath("shot", ".jpeg")
+	defer hdcRun(p, "rm -f "+remote) // 尽力清理，失败无所谓
+
+	if outStr, err := hdcRun(p, "snapshot_display -f "+remote); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ 设备截图失败：%v（%s）\n", err, strings.TrimSpace(outStr))
 		return 1
 	}
-	if err := hdcRecv(p, shotDevicePath, abs); err != nil {
+	if err := hdcRecv(p, remote, abs); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		return 1
+	}
+	// 只检查传输调用成功是不够的，确认文件真的落地且有内容
+	if st, err := os.Stat(abs); err != nil || st.Size() == 0 {
+		fmt.Fprintf(os.Stderr, "❌ 截图文件没有生成：%s\n", abs)
 		return 1
 	}
 	fmt.Println(abs)
@@ -207,14 +229,32 @@ func (n uiNode) interesting() bool {
 
 // fetchLayout 取回控件树。
 func fetchLayout(port int) ([]byte, error) {
-	if out, err := hdcRun(port, "uitest dumpLayout -p "+uiDevicePath); err != nil {
+	remote := uniqueDevicePath("ui", ".json")
+	defer hdcRun(port, "rm -f "+remote)
+
+	if out, err := hdcRun(port, "uitest dumpLayout -p "+remote); err != nil {
 		return nil, fmt.Errorf("dumpLayout 失败：%v（%s）", err, strings.TrimSpace(out))
 	}
-	local := filepath.Join(os.TempDir(), "rex-ohos-ui.json")
-	if err := hdcRecv(port, uiDevicePath, local); err != nil {
+
+	f, err := os.CreateTemp("", "rex-ohos-ui-*.json")
+	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(local)
+	local := f.Name()
+	f.Close()
+	defer os.Remove(local)
+
+	if err := hdcRecv(port, remote, local); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(local)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("控件树为空（dumpLayout 可能失败）")
+	}
+	return data, nil
 }
 
 // cmdUI 打印控件树。
