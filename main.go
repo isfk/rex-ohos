@@ -1,0 +1,755 @@
+package main
+
+// rex-ohos-input —— 把 HarmonyOS 模拟器的画面与操作，塞进 Rex 的一个窗格。
+//
+// 思路：模拟器以 -streamOutput 把每一帧写进 POSIX 共享内存；本程序读出帧，
+// 缩放后按 Kitty graphics protocol 画到当前终端窗格里；键盘鼠标事件则通过
+// hdc + uinput 转发回模拟器。因为 Rex 的终端核心是 libghostty-vt，支持
+// Kitty 图形协议，所以窗格里可以真的显示出画面，而不是字符画。
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const version = "0.1.0"
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "up":
+			os.Exit(cmdUp(os.Args[2:]))
+		case "doctor":
+			os.Exit(cmdDoctor())
+		case "testkitty":
+			os.Exit(cmdTestKitty(os.Args[2:]))
+		case "version", "-v", "--version":
+			fmt.Printf("rex-ohos-input %s\n", version)
+			return
+		}
+	}
+	os.Exit(cmdMirror(os.Args[1:]))
+}
+
+// options 是 mirror 子命令的参数。
+type options struct {
+	port       int
+	emu        string
+	fps        int
+	noInput    bool
+	dryRun     bool
+	debug      bool
+	fmt        int
+	dump       string
+	logPath    string
+	stats      bool
+	dragSmooth int
+}
+
+func cmdMirror(args []string) int {
+	fs := flag.NewFlagSet("mirror", flag.ExitOnError)
+	var o options
+	fs.IntVar(&o.port, "port", 0, "模拟器 hdc 端口（默认自动探测）")
+	fs.StringVar(&o.emu, "emu", "", "模拟器实例名（端口探测不到时用它启动）")
+	fs.IntVar(&o.fps, "fps", 60, "最高帧率（模拟器源就是 60）")
+	fs.BoolVar(&o.noInput, "no-input", false, "只看画面，不转发输入")
+	fs.BoolVar(&o.dryRun, "dry-run", false, "打印要注入的命令而不真的执行")
+	fs.BoolVar(&o.debug, "debug", false, "输出调试信息")
+	fs.IntVar(&o.fmt, "fmt", 32, "Kitty 图像格式：32=RGBA，24=RGB")
+	fs.StringVar(&o.dump, "dump", "", "把第一帧缩放结果写成 PNG（调试用）")
+	fs.StringVar(&o.logPath, "log", "", "-debug 的日志文件（默认 /tmp/rex-ohos-input.log）")
+	fs.BoolVar(&o.stats, "stats", false, "每 2 秒打一次帧率与分段耗时")
+	fs.IntVar(&o.dragSmooth, "drag-smooth", defaultMoveSmoothMS,
+		"拖动平滑时长（毫秒）。小=跟手但发涩，大=顺滑但滞后；0 会让拖动失效")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "用法：rex-ohos-input [flags]\n      rex-ohos-input up -- <实例名>\n      rex-ohos-input doctor\n\n")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(args)
+
+	port, err := resolvePort(o.port)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		if o.emu != "" {
+			fmt.Fprintf(os.Stderr, "   试试：rex-ohos-input up %s\n", o.emu)
+		} else {
+			fmt.Fprintln(os.Stderr, "   试试：rex-ohos-input up \"Pura 90 Pro\"")
+		}
+		return 1
+	}
+
+	src, err := OpenFrameSource(port)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		return 1
+	}
+	defer src.Close()
+
+	hdr, err := src.Header()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ 帧头异常：%v\n", err)
+		return 1
+	}
+
+	// 终端准备
+	raw, err := enterRawMode(int(os.Stdin.Fd()))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ 无法切换终端到 raw 模式：%v\n", err)
+		return 1
+	}
+	defer raw.Restore()
+
+	out := os.Stdout
+	kw := NewKittyWriter(out)
+	if o.fmt == 24 || o.fmt == 32 {
+		kw.Format = o.fmt
+	}
+	if err := kw.EnterAltScreen(); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ 写终端失败：%v\n", err)
+		return 1
+	}
+	defer kw.LeaveAltScreen()
+
+	// 开启 SGR 鼠标上报，并尝试 kitty 的像素级坐标（?1016）。
+	// 不支持 ?1016 的终端会直接忽略，坐标自动退回格子单位。
+	if !o.noInput {
+		_, _ = writeStr(out, "\x1b[?1002h\x1b[?1006h\x1b[?1016h")
+		defer func() { _, _ = writeStr(out, "\x1b[?1002l\x1b[?1006l\x1b[?1016l") }()
+	}
+
+	// 输入通道
+	var dev *Device
+	if !o.noInput {
+		dev, err = NewDevice(port)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  输入转发不可用：%v\n", err)
+		} else {
+			defer dev.Close()
+			dev.DryRun = o.dryRun
+			if o.dragSmooth > 0 {
+				dev.MoveSmoothMS = o.dragSmooth
+			}
+			// 流分辨率必须同步给 Device，否则坐标不会换算成真机分辨率
+			dev.StreamW, dev.StreamH = int(hdr.Width), int(hdr.Height)
+		}
+	}
+
+	// 格子像素尺寸与鼠标坐标模式，优先级：
+	//   1. 问 Rex 自己（唯一能给真实像素的地方）
+	//   2. TIOCGWINSZ 的 xpixel/ypixel
+	//   3. CSI 16 t（注意：很多终端这里回的是"点"，不一定等于像素）
+	//   4. 8x16 兜底
+	cw, ch, pixelMouse, rexOK := rexGeometry()
+	cellSrc := "Rex API"
+	if !rexOK {
+		cw = 0
+		if w, h, src := cellSizeFromWinsize(); w > 0 {
+			cw, ch, cellSrc = w, h, src
+		} else if w, h, ok := queryCellSize(int(os.Stdin.Fd())); ok {
+			cw, ch, cellSrc = w, h, "CSI 16t"
+		} else {
+			cw, ch, cellSrc = 8, 16, "默认值"
+		}
+	}
+
+	m := &mirror{
+		src:        src,
+		kw:         kw,
+		dev:        dev,
+		opts:       o,
+		last:       ^uint32(0),
+		img:        nil,
+		srcW:       int(hdr.Width),
+		srcH:       int(hdr.Height),
+		cw:         cw,
+		ch:         ch,
+		pixelMouse: pixelMouse,
+	}
+
+	// 调试日志一律写文件：写终端会推动光标、把画面顶上去，点击坐标就跟着偏。
+	if o.debug || o.stats {
+		path := o.logPath
+		if path == "" {
+			path = "/tmp/rex-ohos-input.log"
+		}
+		if f, ferr := os.Create(path); ferr == nil {
+			m.log = f
+			defer f.Close()
+		} else {
+			fmt.Fprintf(os.Stderr, "⚠️  打不开日志 %s：%v\n", path, ferr)
+		}
+	}
+	if m.dev != nil {
+		m.dev.Log = m.log
+	}
+	m.rexWatch = rexOK
+	m.logf("rex-ohos-input 启动，端口 %d，源 %dx%d，格 %dx%d（来源 %s），像素鼠标 %v\n",
+		port, m.srcW, m.srcH, cw, ch, cellSrc, pixelMouse)
+
+	// 退出信号
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM, syscall.SIGWINCH)
+	go func() {
+		for s := range sigc {
+			if s == syscall.SIGWINCH {
+				m.needResize.Store(true)
+				continue
+			}
+			m.quit.Store(true)
+			return
+		}
+	}()
+
+	// 格子尺寸跟踪：窗格被显示 / 字体变了，Rex 报的值都会变
+	if m.rexWatch {
+		go m.watchCellSize()
+	}
+
+	// stdin 事件循环
+	if !o.noInput {
+		go m.readInput()
+	}
+
+	if err := m.run(); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// mirror 是主循环。
+type mirror struct {
+	src  *FrameSource
+	kw   *KittyWriter
+	dev  *Device
+	opts options
+	last uint32
+	img  *Image
+	srcW int
+	srcH int
+	// 图像占用的格子数与锚点（1 起）。绘制和命中测试都以这一组数为准，
+	// 这样即使终端把像素尺寸报得不准，两边也不会各算一套。
+	imgCols    int
+	imgRows    int
+	acol       int
+	arow       int
+	termCols   int
+	termRows   int
+	cw         int    // 单格像素宽（真实设备像素，不是"点"）
+	ch         int    // 单格像素高
+	pixelMouse bool   // 鼠标事件带的是像素坐标还是格子坐标
+	pressed    bool   // 当前是否按着（按下了就必须记得抬起）
+	snap       []byte // 复用：防撕裂的帧快照
+	imgOffX    int    // 图像左上角在窗格内的像素偏移
+	imgOffY    int
+	imgW       int // 图像像素尺寸
+	imgH       int
+	log        *os.File
+	frame      int64
+
+	rexWatch  bool
+	pendingCW atomicInt64
+	pendingCH atomicInt64
+	cellDirty atomicBool
+
+	quit       atomicBool
+	needResize atomicBool
+}
+
+func (m *mirror) run() error {
+	m.resize()
+
+	// 目标帧间隔。注意这里只是"上限"：有新帧就立刻画，不会干等下一个 tick。
+	interval := time.Second / time.Duration(max(1, m.opts.fps))
+	next := time.Now()
+
+	var (
+		statAt    = time.Now()
+		rendered  int
+		scaleSum  time.Duration
+		encodeSum time.Duration
+		writeSum  time.Duration
+		wireBytes int
+	)
+
+	for {
+		if m.quit.Load() {
+			m.releaseTouch()
+			return nil
+		}
+		if m.cellDirty.Swap(false) {
+			// 窗格被显示后 Rex 才会报真实格子像素，换掉后必须重新适配，
+			// 否则图片会被终端按新格子二次缩放，看起来就是"垂直拉伸"。
+			m.cw = int(m.pendingCW.Load())
+			m.ch = int(m.pendingCH.Load())
+			m.resize()
+			m.last = ^uint32(0)
+		}
+		if m.needResize.Swap(false) {
+			m.resize()
+			m.last = ^uint32(0)
+		}
+
+		hdr, err := m.src.Header()
+		if err != nil {
+			time.Sleep(4 * time.Millisecond)
+			continue
+		}
+		if hdr.Seq == m.last {
+			// 画面没变，小睡一下再看。0.5ms 让延迟足够低又不烧 CPU。
+			time.Sleep(500 * time.Microsecond)
+			continue
+		}
+		// 有新帧，但还没到允许绘制的时刻。
+		// 这里必须"一次睡到位"：早先每轮只睡 1ms 再回来查，光睡眠粒度的
+		// 误差就把 60fps 硬生生拖到 47fps。
+		if wait := time.Until(next); wait > 0 {
+			if wait > 2*time.Millisecond {
+				time.Sleep(wait - time.Millisecond)
+			} else {
+				time.Sleep(wait)
+			}
+			continue
+		}
+		m.last = hdr.Seq
+
+		if int(hdr.Width) != m.srcW || int(hdr.Height) != m.srcH {
+			m.srcW, m.srcH = int(hdr.Width), int(hdr.Height)
+			if m.dev != nil {
+				m.dev.StreamW, m.dev.StreamH = m.srcW, m.srcH
+			}
+			m.resize()
+		}
+
+		// 从共享内存拷一份不会撕裂的快照再缩放：那块缓冲区模拟器正在写，
+		// 直接读会拿到"半新半旧"的帧，拖动时看到的就是抖动/横条。
+		if cap(m.snap) < int(hdr.Payload) {
+			m.snap = make([]byte, hdr.Payload)
+		}
+		var px []byte
+		var ok bool
+		hdr, px, ok = m.src.Snapshot(hdr, m.snap[:hdr.Payload])
+		if !ok {
+			continue
+		}
+		start := time.Now()
+		sc0 := start
+		if err := Scale(px, m.srcW, m.srcH, m.img); err != nil {
+			continue
+		}
+		scaleSum += time.Since(sc0)
+
+		if m.opts.dump != "" {
+			if err := dumpScaled(m.opts.dump, m.img); err != nil {
+				m.logf("写 PNG 失败：%v\n", err)
+			}
+			m.logf("已写出 %s（%dx%d）\n", m.opts.dump, m.img.W, m.img.H)
+			m.opts.dump = ""
+		}
+		if err := m.kw.Draw(m.img, m.acol, m.arow, m.imgCols, m.imgRows); err != nil {
+			return err
+		}
+		encodeSum += m.kw.LastEncode
+		writeSum += m.kw.LastWrite
+		wireBytes += len(m.kw.b64)
+		m.frame++
+		rendered++
+
+		// 节拍按"这一帧开始处理的时刻"推进，不能按结束时刻，否则我们自己的
+		// 处理耗时会被叠加进帧间隔：60fps 的源会硬生生掉成 47fps。
+		next = start.Add(interval)
+		if next.Before(time.Now()) {
+			next = time.Now()
+		}
+
+		if m.opts.stats && time.Since(statAt) >= 2*time.Second {
+			el := time.Since(statAt).Seconds()
+			m.logf("[stat] 渲染 %.1f fps（上限 %d），scale %.2fms，编码 %.2fms，写 %.2fms，单帧 %.1f KB\n",
+				float64(rendered)/el, m.opts.fps,
+				float64(scaleSum.Microseconds())/1000/float64(max(1, rendered)),
+				float64(encodeSum.Microseconds())/1000/float64(max(1, rendered)),
+				float64(writeSum.Microseconds())/1000/float64(max(1, rendered)),
+				float64(wireBytes)/1024/float64(max(1, rendered)))
+			statAt, rendered, scaleSum, encodeSum, writeSum, wireBytes = time.Now(), 0, 0, 0, 0, 0
+		}
+	}
+}
+
+// releaseTouch 退出前把还按着的手指抬起来，免得模拟器一直停在按下状态。
+func (m *mirror) releaseTouch() {
+	if m.dev != nil && m.pressed {
+		m.pressed = false
+		m.dev.TouchUp(m.dev.lastX, m.dev.lastY)
+	}
+}
+
+// watchCellSize 定期回问 Rex 真实的格子像素尺寸。
+//
+// 窗格没被任何客户端显示时，Rex 的 size 会返回占位值 8x16；一旦窗格真的
+// 出现在屏幕上，才变成真实值（实测 14x32）。启动时窗格常常还是"隐藏"的，
+// 所以必须持续校正，不能只问一次。
+func (m *mirror) watchCellSize() {
+	for !m.quit.Load() {
+		time.Sleep(3 * time.Second)
+		if m.quit.Load() {
+			return
+		}
+		cw, ch, _, ok := rexGeometry()
+		if !ok || cw <= 0 || ch <= 0 {
+			continue
+		}
+		if cw == m.pendingOrCurrentCW() && ch == m.pendingOrCurrentCH() {
+			continue
+		}
+		m.logf("[cell] 格子尺寸变化 %dx%d -> %dx%d\n",
+			m.pendingOrCurrentCW(), m.pendingOrCurrentCH(), cw, ch)
+		m.pendingCW.Store(int64(cw))
+		m.pendingCH.Store(int64(ch))
+		m.cellDirty.Store(true)
+	}
+}
+
+func (m *mirror) pendingOrCurrentCW() int {
+	if v := m.pendingCW.Load(); v > 0 {
+		return int(v)
+	}
+	return m.cw
+}
+
+func (m *mirror) pendingOrCurrentCH() int {
+	if v := m.pendingCH.Load(); v > 0 {
+		return int(v)
+	}
+	return m.ch
+}
+
+// fitCells 算出让源图等比铺满窗格所需的格子数。
+//
+// 关键是 cw/ch 必须是终端的"真实设备像素"尺寸。搞错会出现两种典型症状：
+//   - 比率偏了 -> 图片被终端按真实格子二次缩放，看起来变形
+//   - 数值偏小 -> 图片像素远小于格子覆盖的像素，细节糊成一片
+func fitCells(termCols, termRows, cw, ch, srcW, srcH int) (ncols, nrows int) {
+	if termCols <= 0 || termRows <= 0 || cw <= 0 || ch <= 0 || srcW <= 0 || srcH <= 0 {
+		return 1, 1
+	}
+	availW, availH := termCols*cw, termRows*ch
+	ncols, nrows = termCols, termRows
+	if srcW*availH > srcH*availW {
+		// 源图相对窗格更"宽"：横向铺满，高度按比例收
+		nrows = max(1, (2*availW*srcH+srcW*ch)/(2*srcW*ch))
+	} else {
+		// 源图相对窗格更"高"：纵向铺满，宽度按比例收
+		ncols = max(1, (2*availH*srcW+srcH*cw)/(2*srcH*cw))
+	}
+	return min(ncols, termCols), min(nrows, termRows)
+}
+
+// resize 依据当前窗格尺寸重算输出图大小与锚点。
+//
+// 计算全部以"格子"为单位：图像宽高都取整数个格子，锚点也是格子坐标。
+// 像素尺寸只用来决定缩放的采样密度，不参与命中测试——否则像素取整的
+// 误差会一点点积累成明显的点击偏移。
+func (m *mirror) resize() {
+	ws, err := GetWinSize(int(os.Stdout.Fd()))
+	if err != nil {
+		return
+	}
+	m.termCols, m.termRows = int(ws.Col), int(ws.Row)
+	if m.termCols == 0 || m.termRows == 0 || m.srcW == 0 || m.srcH == 0 {
+		return
+	}
+
+	cw, ch := m.cw, m.ch
+	if cw <= 0 || ch <= 0 {
+		cw, ch = 8, 16
+	}
+
+	// 等比塞进窗格：先看源图相对窗格是“偏高”还是“偏宽”，再算另一维要多少格。
+	availW, availH := m.termCols*cw, m.termRows*ch
+	ncols, nrows := m.termCols, m.termRows
+	if m.srcW*availH > m.srcH*availW {
+		// 源图比窗格更宽，横向铺满，高度按比例算
+		nrows = max(1, (2*availW*m.srcH+m.srcW*ch)/(2*m.srcW*ch))
+	} else {
+		// 源图比窗格更高，纵向铺满，宽度按比例算
+		ncols = max(1, (2*availH*m.srcW+m.srcH*cw)/(2*m.srcH*cw))
+	}
+	ncols = min(ncols, m.termCols)
+	nrows = min(nrows, m.termRows)
+
+	m.imgCols, m.imgRows = ncols, nrows
+	m.acol = (m.termCols-ncols)/2 + 1
+	m.arow = (m.termRows-nrows)/2 + 1
+
+	// 图像的像素尺寸正好是这些格子覆盖的像素，避免终端再做一次缩放
+	w, h := ncols*cw, nrows*ch
+	m.imgW, m.imgH = w, h
+	m.imgOffX = (m.termCols - ncols) / 2 * cw
+	m.imgOffY = (m.termRows - nrows) / 2 * ch
+	if m.img == nil || m.img.W != w || m.img.H != h {
+		m.img = newImage(w, h)
+	}
+	m.logf("[geom] 窗格 %dx%d 格，图 %dx%d 像素 = %dx%d 格，锚点 (%d,%d) 偏移 (%d,%d)，源 %dx%d\n",
+		m.termCols, m.termRows, w, h, ncols, nrows, m.acol, m.arow, m.imgOffX, m.imgOffY, m.srcW, m.srcH)
+}
+
+// readInput 读 stdin，把鼠标键盘事件转成设备操作。
+func (m *mirror) readInput() {
+	buf := make([]byte, 4096)
+	p := &InputParser{}
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			for _, ev := range p.Feed(buf[:n]) {
+				m.handle(ev)
+			}
+		}
+		if err != nil {
+			m.quit.Store(true)
+			return
+		}
+	}
+}
+
+func (m *mirror) handle(ev Event) {
+	m.logf("[ev] %s\n", ev)
+	if ev.Kind == EvQuit {
+		m.quit.Store(true)
+		return
+	}
+	if ev.Kind == EvKey {
+		if ev.Code == keyEscape {
+			// Esc 不直接退出，避免误触
+			return
+		}
+		if m.dev != nil {
+			m.dev.Key(ev.Code)
+		}
+		return
+	}
+	if m.dev == nil {
+		return
+	}
+	x, y, ok := m.toStream(ev.Col, ev.Row)
+	if !ok {
+		return
+	}
+	if ev.Kind == EvWheel {
+		// 一格滚轮滚动 1/16 屏高。累积合并由 Device.Scroll 负责，
+		// 这里只负责把"几格"折算成像素。
+		dy := m.srcH / 16
+		if ev.Amount < 0 {
+			dy = -dy
+		}
+		m.dev.Scroll(x, y, -dy)
+		return
+	}
+	m.applyGesture(m.dev, ev, x, y)
+}
+
+// touchSink 是手势能产生的三类触摸动作。
+type touchSink interface {
+	TouchDown(x, y int)
+	TouchMove(x, y int)
+	TouchUp(x, y int)
+}
+
+// applyGesture 把鼠标事件翻译成触摸指令。
+//
+// 必须是严格的 down -> move* -> up。早先在 up 时又补发了一次 `uinput -T -c`
+// （点击），等于"一个没松手的手势 + 一次额外点击"：模拟器会把动画放两遍，
+// 而且那根手指永远不会抬起。所以这里只做配对，绝不额外补点击。
+func (m *mirror) applyGesture(sink touchSink, ev Event, x, y int) {
+	switch ev.Kind {
+	case EvDown:
+		if ev.Btn != 0 {
+			return
+		}
+		if m.pressed {
+			// 上一个手势没收到 up 就先补上，避免叠两根手指
+			m.pressed = false
+			sink.TouchUp(x, y)
+		}
+		m.pressed = true
+		sink.TouchDown(x, y)
+	case EvMove:
+		if !m.pressed {
+			return
+		}
+		sink.TouchMove(x, y)
+	case EvUp:
+		if !m.pressed {
+			return
+		}
+		m.pressed = false
+		sink.TouchUp(x, y)
+	case EvWheel:
+		// 滚轮是独立的滑动手势，调用方另行处理
+	}
+}
+
+// toStream 把鼠标事件坐标换算成流分辨率下的像素坐标。
+//
+// 两种坐标空间必须分清，混用就是"点不准"的根源：
+//   - pixelMouse：事件带的是设备像素，直接减图像偏移即可，精度 1 像素
+//   - 否则：事件带的是格子序号（1 起），取格子中心，精度一格
+func (m *mirror) toStream(col, row int) (int, int, bool) {
+	if m.imgW <= 0 || m.imgH <= 0 || m.img == nil {
+		return 0, 0, false
+	}
+	if m.pixelMouse {
+		px := col - 1 - m.imgOffX
+		py := row - 1 - m.imgOffY
+		if px < 0 || py < 0 || px >= m.imgW || py >= m.imgH {
+			return 0, 0, false
+		}
+		return px * m.srcW / m.imgW, py * m.srcH / m.imgH, true
+	}
+	if m.imgCols <= 0 || m.imgRows <= 0 {
+		return 0, 0, false
+	}
+	rc := col - m.acol
+	rr := row - m.arow
+	if rc < 0 || rr < 0 || rc >= m.imgCols || rr >= m.imgRows {
+		return 0, 0, false
+	}
+	x := (2*rc + 1) * m.srcW / (2 * m.imgCols)
+	y := (2*rr + 1) * m.srcH / (2 * m.imgRows)
+	return x, y, true
+}
+
+// logf 写调试日志。绝不写 stdout/stderr：那会把光标推走、把画面顶上去。
+func (m *mirror) logf(format string, args ...any) {
+	if m.log == nil {
+		return
+	}
+	fmt.Fprintf(m.log, format, args...)
+}
+
+// resolvePort 决定要连哪个 hdc 端口。
+func resolvePort(given int) (int, error) {
+	if given > 0 {
+		return given, nil
+	}
+	if p := portFromHDC(); p > 0 {
+		return p, nil
+	}
+	return 0, errors.New("没有找到正在运行的模拟器；先 `rex-ohos-input up` 启动一个，或用 -port 指定端口")
+}
+
+// portFromHDC 从 hdc list targets 里挑一个 127.0.0.1:<port>。
+func portFromHDC() int {
+	hdc, err := findHDC()
+	if err != nil {
+		return 0
+	}
+	out, err := exec.Command(hdc, "list", "targets").Output()
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if host, p, ok := strings.Cut(line, ":"); ok && host == "127.0.0.1" {
+			if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// cmdUp 启动一个带 -streamOutput 的模拟器实例。
+func cmdUp(args []string) int {
+	fs := flag.NewFlagSet("up", flag.ExitOnError)
+	port := fs.Int("port", 12345, "hdc 端口（同时决定共享内存名）")
+	window := fs.Bool("window", false, "同时显示模拟器自身窗口")
+	_ = fs.Parse(args)
+
+	name := fs.Arg(0)
+	if name == "" {
+		name = "Pura 90 Pro"
+	}
+	// 实例名是单独一个 argv，不经过 shell，但还是挡一下以 "-" 开头的输入，
+	// 免得被模拟器当成别的命令行开关。
+	if strings.HasPrefix(name, "-") {
+		fmt.Fprintf(os.Stderr, "❌ 实例名不能以 - 开头：%q\n", name)
+		return 1
+	}
+	exe, root, err := emulatorPaths()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		return 1
+	}
+
+	emuArgs := []string{"-start", name, "-instancePath", root, "-streamOutput",
+		"-hdcPort", strconv.Itoa(*port)}
+	if !*window {
+		emuArgs = append(emuArgs, "-noWindow")
+	}
+	cmd := exec.Command(exe, emuArgs...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "❌ 启动模拟器失败：%v\n", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "▶ 模拟器「%s」正在启动，hdc 端口 %d\n", name, *port)
+	fmt.Fprintf(os.Stderr, "  等它开机完成后运行：rex-ohos-input -port %d\n", *port)
+	return 0
+}
+
+func emulatorPaths() (exe, instanceRoot string, err error) {
+	exe = "/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator"
+	if _, e := os.Stat(exe); e != nil {
+		return "", "", fmt.Errorf("找不到模拟器可执行文件：%s", exe)
+	}
+	home, _ := os.UserHomeDir()
+	instanceRoot = home + "/.Huawei/Emulator/deployed"
+	return exe, instanceRoot, nil
+}
+
+// cmdDoctor 打印环境自检信息。
+func cmdDoctor() int {
+	fmt.Printf("rex-ohos-input %s\n\n", version)
+
+	if hdc, err := findHDC(); err != nil {
+		fmt.Printf("hdc        ❌ %v\n", err)
+	} else {
+		fmt.Printf("hdc        ✅ %s\n", hdc)
+	}
+	if exe, _, err := emulatorPaths(); err != nil {
+		fmt.Printf("emulator   ❌ %v\n", err)
+	} else {
+		fmt.Printf("emulator   ✅ %s\n", exe)
+	}
+	if port := portFromHDC(); port > 0 {
+		fmt.Printf("设备端口    ✅ 127.0.0.1:%d\n", port)
+		if src, err := OpenFrameSource(port); err != nil {
+			fmt.Printf("画面通道    ❌ %v\n", err)
+		} else {
+			h, _ := src.Header()
+			fmt.Printf("画面通道    ✅ %dx%d，第 %d 帧，段长 %d 字节\n",
+				h.Width, h.Height, h.Seq, src.Size())
+			src.Close()
+		}
+	} else {
+		fmt.Printf("设备端口    ⚠️  没有运行中的模拟器\n")
+	}
+	ws, err := GetWinSize(int(os.Stdout.Fd()))
+	if err != nil {
+		fmt.Printf("终端窗格    ⚠️  %v\n", err)
+	} else {
+		fmt.Printf("终端窗格    %dx%d 格，%dx%d 像素\n", ws.Col, ws.Row, ws.Xpixel, ws.Ypixel)
+	}
+	return 0
+}
+
+func writeStr(f *os.File, s string) (int, error) { return f.WriteString(s) }

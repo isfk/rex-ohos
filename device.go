@@ -1,0 +1,337 @@
+package main
+
+// device.go —— 通过 hdc 把输入注入模拟器。
+//
+// 用 uinput 的触摸/键盘接口：
+//   uinput -T -d x y     按下
+//   uinput -T -m x0 y0 x1 y1 keep smooth
+//   uinput -T -u x y     抬起
+//   uinput -K -d n / -u n 按键
+//
+// 设备命令每次单独 fork 一个 hdc 进程执行，顺序天然串行。
+// 长驻 `hdc shell` 的方案已验证不可行，见 send 的注释。
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 触摸移动的平滑时长（毫秒）由 NewDevice 注入，默认 defaultMoveSmoothMS。
+//
+// 这个值很讲究：
+//   - 0  → 设备端根本不产生移动事件，直接表现为"按住拖不动"
+//   - 小  → 每条命令约 82ms+smooth 返回来，手指"跳一下停一下"，看着抖
+//   - 大  → 手指连续移动的时间占比高、更顺，但整体明显滞后
+//
+// 单条命令实测：smooth=8 → 92ms，40 → 134ms，100 → 247ms。
+const defaultMoveSmoothMS = 40
+
+// Device 是模拟器的一条输入通道。
+type Device struct {
+	Port    int
+	RealW   int
+	RealH   int
+	StreamW int
+	StreamH int
+	HDCPath string
+	Log     io.Writer // 调试输出；nil 表示不打
+	DryRun  bool
+	// MoveSmoothMS 是触摸移动的平滑时长，见 defaultMoveSmoothMS 的说明。
+	MoveSmoothMS int
+	lastX        int
+	lastY        int
+	mu           sync.Mutex
+
+	// 拖动是“最新位置覆盖”而不是排队：鼠标一抖就是几十个 move 事件，
+	// 每个都 fork 一个 hdc（几十毫秒），排起队来松手后还在回放。
+	moveMu     sync.Mutex
+	pendingX   int
+	pendingY   int
+	hasPending bool
+	moveBusy   bool
+
+	// 滚轮同样是"累积合并"：转两下不能排两个完整滑动，否则松手后还在滚。
+	scrollMu      sync.Mutex
+	scrollX       int
+	scrollY       int
+	pendingScroll int
+	scrollBusy    bool
+}
+
+// NewDevice 探测 hdc 路径与真机分辨率。
+func NewDevice(port int) (*Device, error) {
+	hdc, err := findHDC()
+	if err != nil {
+		return nil, err
+	}
+	d := &Device{Port: port, HDCPath: hdc, MoveSmoothMS: defaultMoveSmoothMS}
+	if err := d.probeResolution(); err != nil {
+		// 分辨率探测失败不致命，退化为按流分辨率下发
+		fmt.Fprintf(os.Stderr, "警告：探测真机分辨率失败（%v），按流分辨率下发坐标\n", err)
+		d.RealW, d.RealH = 0, 0
+	}
+	return d, nil
+}
+
+func findHDC() (string, error) {
+	if p, err := exec.LookPath("hdc"); err == nil {
+		return p, nil
+	}
+	// 常见的 DevEco / command-line-tools 安装位置（用 $HOME 拼接，不写死用户名）
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		home + "/command-line-tools/sdk/default/openharmony/toolchains/hdc",
+		"/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc",
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c, nil
+		}
+	}
+	// 在 DevEco 目录里兜底搜一把
+	matches, _ := filepath.Glob("/Applications/DevEco-Studio.app/Contents/**/toolchains/hdc")
+	if len(matches) > 0 {
+		return matches[0], nil
+	}
+	return "", fmt.Errorf("找不到 hdc，请把 DevEco 的 toolchains 目录加进 PATH")
+}
+
+var resRe = regexp.MustCompile(`render resolution=(\d+)x(\d+)`)
+
+func (d *Device) probeResolution() error {
+	out, err := d.hdcOnce("hidumper -s RenderService -a screen")
+	if err != nil {
+		return err
+	}
+	m := resRe.FindStringSubmatch(out)
+	if m == nil {
+		return fmt.Errorf("hidumper 输出里没有分辨率")
+	}
+	d.RealW, _ = strconv.Atoi(m[1])
+	d.RealH, _ = strconv.Atoi(m[2])
+	return nil
+}
+
+// hdcOnce 跑一条一次性 hdc 命令。
+func (d *Device) hdcOnce(shellCmd string) (string, error) {
+	cmd := exec.Command(d.HDCPath, "-t", fmt.Sprintf("127.0.0.1:%d", d.Port), "shell", shellCmd)
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil && len(out) == 0 {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// send 把一条设备命令交给设备执行。
+//
+// 早先想用长驻 `hdc shell` 逐行喂命令，实测行不通：hdc 会报
+// "Not support stdio TTY mode" 然后 "Command aborted"，stdin 里的命令
+// 全被吞掉。所以这里老老实实每条命令 fork 一次 hdc。代价是每次多几十
+// 毫秒，但触摸手势的顺序天然由串行执行保证，反而更稳。
+func (d *Device) send(cmdline string) {
+	if d.DryRun {
+		if d.Log != nil {
+			fmt.Fprintf(d.Log, "[dry] %s\n", cmdline)
+		}
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cmd := exec.Command(d.HDCPath, "-t", fmt.Sprintf("127.0.0.1:%d", d.Port), "shell", cmdline)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	if d.Log != nil {
+		fmt.Fprintf(d.Log, "[hdc] %s -> %s", cmdline, strings.TrimSpace(string(out)))
+		if err != nil {
+			fmt.Fprintf(d.Log, " (%v)", err)
+		}
+		fmt.Fprintln(d.Log)
+	}
+}
+
+// StreamToReal 把流分辨率坐标换算成真机坐标。
+func (d *Device) StreamToReal(x, y int) (int, int) {
+	if d.RealW == 0 || d.StreamW == 0 {
+		return x, y
+	}
+	rx := x * d.RealW / d.StreamW
+	ry := y * d.RealH / d.StreamH
+	return rx, ry
+}
+
+// TouchDown 按下。
+func (d *Device) TouchDown(x, y int) {
+	d.lastX, d.lastY = d.StreamToReal(x, y)
+	d.send(fmt.Sprintf("uinput -T -d %d %d", d.lastX, d.lastY))
+}
+
+// TouchMove 拖动到新位置。
+//
+// 只记"最新目标"，由后台协程逐个消化：同一时刻最多只有一个 hdc -m 在飞，
+// 中间位置直接丢掉（移动端也是这样合并触摸事件的）。
+func (d *Device) TouchMove(x, y int) {
+	rx, ry := d.StreamToReal(x, y)
+	d.moveMu.Lock()
+	d.pendingX, d.pendingY = rx, ry
+	d.hasPending = true
+	start := !d.moveBusy
+	if start {
+		d.moveBusy = true
+	}
+	d.moveMu.Unlock()
+	if start {
+		go d.moveLoop()
+	}
+}
+
+func (d *Device) moveLoop() {
+	for {
+		d.moveMu.Lock()
+		if !d.hasPending {
+			d.moveBusy = false
+			d.moveMu.Unlock()
+			return
+		}
+		tx, ty := d.pendingX, d.pendingY
+		d.hasPending = false
+		fromX, fromY := d.lastX, d.lastY
+		d.moveMu.Unlock()
+
+		if tx == fromX && ty == fromY {
+			continue
+		}
+		// 最后一个参数是平滑时长，必须给一个非零值：给 0 设备端不产生任何
+		// 移动事件（实测"按住拖不动"就是这么来的）。也不宜太大，单条命令的
+		// 耗时约 82ms + 1.3×smooth，值越大拖动越滞后。
+		d.send(fmt.Sprintf("uinput -T -m %d %d %d %d %d", fromX, fromY, tx, ty, d.MoveSmoothMS))
+		d.moveMu.Lock()
+		d.lastX, d.lastY = tx, ty
+		d.moveMu.Unlock()
+	}
+}
+
+// waitMoves 等后台的移动命令都发完，保证抬手不会插到移动前面。
+func (d *Device) waitMoves() {
+	for {
+		d.moveMu.Lock()
+		busy := d.moveBusy || d.hasPending
+		d.moveMu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TouchUp 抬起。
+func (d *Device) TouchUp(x, y int) {
+	d.waitMoves()
+	rx, ry := d.StreamToReal(x, y)
+	d.send(fmt.Sprintf("uinput -T -u %d %d", rx, ry))
+	d.lastX, d.lastY = rx, ry
+}
+
+const (
+	// maxScrollAccum 限制一次最多累积多少设备像素的滚动，防止攒出十几次拖拽。
+	maxScrollAccum = 700
+	// -g 的按下时间下限，规范要求 >= 500ms，总时长至少是它的两倍。
+	minPressMS = 500
+	// 单次拖拽的总时长上限，再长就太迟钝了。
+	maxDragTotalMS = 1500
+)
+
+// Scroll 累积滚轮滚动量，由后台协程串行消化。
+//
+// 早先是"一格滚轮 = 一次完整滑动"，一次滑动要发 d/m/u 三条 hdc（约 450ms）。
+// 滚轮转两下就排两个滑动，松手后画面还在滚，而且每格距离还是 1/6 屏高，太远。
+func (d *Device) Scroll(x, y, dyStream int) {
+	rx, ry := d.StreamToReal(x, y)
+	_, ry2 := d.StreamToReal(x, y+dyStream)
+	dy := ry2 - ry
+
+	d.scrollMu.Lock()
+	d.scrollX, d.scrollY = rx, ry
+	d.pendingScroll += dy
+	if d.pendingScroll > maxScrollAccum {
+		d.pendingScroll = maxScrollAccum
+	}
+	if d.pendingScroll < -maxScrollAccum {
+		d.pendingScroll = -maxScrollAccum
+	}
+	start := !d.scrollBusy
+	if start {
+		d.scrollBusy = true
+	}
+	d.scrollMu.Unlock()
+	if start {
+		go d.scrollLoop()
+	}
+}
+
+func (d *Device) scrollLoop() {
+	for {
+		d.scrollMu.Lock()
+		if d.pendingScroll == 0 {
+			d.scrollBusy = false
+			d.scrollMu.Unlock()
+			return
+		}
+		dy := d.pendingScroll
+		d.pendingScroll = 0
+		x, y := d.scrollX, d.scrollY
+		d.scrollMu.Unlock()
+
+		d.swipeOnce(x, y, dy)
+	}
+}
+
+// swipeOnce 用 -g 做一次完整拖拽。
+//
+// 为什么不用 d/m/u：那样松手时的手势速度很高，系统会当成"甩"，加上惯性后
+// 实际滚动量是拖拽距离的 2.4 倍（实测拖 172px 滚了 410px），完全不可控。
+// 试过末尾停顿、加长平滑时间、拆成多段小移动，都压不住惯性。
+//
+// -g 的 pressTime 最短 500ms、totalTime 至少 2×pressTime，所以一次至少 1 秒，
+// 但实测滚动量 ≈ 拖拽距离（172px 拖 → 160px 滚，0.93 倍），可以按格精确控制。
+func (d *Device) swipeOnce(x, y, dy int) {
+	if dy == 0 {
+		return
+	}
+	d.waitMoves()
+
+	dist := dy
+	if dist < 0 {
+		dist = -dist
+	}
+	// 保持速度在 500px/s 以内，避免又滑出惯性
+	total := max(2*minPressMS, dist*2)
+	total = min(total, maxDragTotalMS)
+
+	d.send(fmt.Sprintf("uinput -T -g %d %d %d %d %d %d", x, y, x, y+dy, minPressMS, total))
+	d.moveMu.Lock()
+	d.lastX, d.lastY = x, y+dy
+	d.moveMu.Unlock()
+}
+
+// Key 按下并释放一个按键。
+func (d *Device) Key(code int) {
+	d.send(fmt.Sprintf("uinput -K -d %d -u %d", code, code))
+}
+
+// Text 输入文本。
+func (d *Device) Text(s string) {
+	s = strings.ReplaceAll(s, "\n", " ")
+	d.send(fmt.Sprintf("uinput -K -t \"%s\"", s))
+}
+
+// Close 释放资源。现在没有长驻进程了，留个口子方便以后加。
+func (d *Device) Close() {}
