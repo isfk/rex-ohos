@@ -1,16 +1,42 @@
 # rex-ohos
 
-把 **HarmonyOS 模拟器**塞进 [Rex](https://www.superlogical.com/rex/) 的一个窗格里——画面实时显示，鼠标键盘直接操作。
+把 **HarmonyOS 模拟器**搬进 [Rex](https://www.superlogical.com/rex/) 的终端窗格：
+画面实时显示，鼠标键盘直接操作；另外提供一组命令式子命令，让 agent 不必盯着画面
+猜坐标，而是按**控件**驱动 UI。
 
+- **画面** —— 模拟器的 `-streamOutput` 共享内存 → Kitty graphics protocol。
+  窗格里是真像素而不是字符画，稳定 60fps。
+- **操作** —— `hdc shell uinput` 注入触摸与按键，点击误差约 3 个设备像素。
+- **给 agent** —— `ui` 产出控件树（带中心坐标），`click --text/--id` 按控件点，
+  `wait` 等界面就绪，`shot` 出图，退出码即控制流。
+- 零第三方依赖，单个二进制。
+
+## 安装
+
+需要 macOS，以及 Rex 与 DevEco Studio 提供的模拟器和 `hdc`。
+
+```bash
+git clone https://github.com/isfk/rex-ohos.git
+cd rex-ohos && go build -o rex-ohos .
 ```
-┌─ Rex 窗格 ─────────────────┐
-│  ┌──────────┐              │
-│  │ 01 : 24  │  ← 模拟器画面 │
-│  │  锁屏/桌面│    实时渲染   │
-│  └──────────┘              │
-│  > 你的代码、日志、代理……    │
-└────────────────────────────┘
+
+或者直接：
+
+```bash
+go install github.com/isfk/rex-ohos@latest
 ```
+
+放到 PATH 里即可，例如 `~/Projects/bin`。
+
+## 30 秒跑起来
+
+```bash
+rex-ohos doctor                     # 环境自检：hdc / 模拟器 / 共享内存 / 窗格
+rex-ohos up "Pura 90 Pro"           # 无窗口启动模拟器并导出画面
+rex run --split=below -- rex-ohos   # 在 Rex 窗格里显示它
+```
+
+窗格里：左键点按、拖动滑动、滚轮翻页、直接打字、`Ctrl-C` 退出。
 
 ## 为什么能行
 
@@ -271,3 +297,4 @@ rex run --split=below --ratio 55 -- ./rex-ohos
 | `selftest.go` | `testkitty` 自检与 PNG 落盘 |
 | `ui.go` | 命令式子命令：截图 / 控件树 / 按控件点击 / 输入文字 |
 | `action.go` | 脚本化动作：滑动 / 按键 / 拉起应用 / 等待界面 |
+| `LICENSE` | MIT |
