@@ -397,6 +397,18 @@ func (m *mirror) run() error {
 			m.resize()
 			m.last = ^uint32(0)
 		}
+		// 统计按时间触发，不依赖"绘制成功"：画面冻结或一直不出帧时，
+		// 这里仍会每 2 秒报一次 0 fps，正是需要被看见的状态。
+		if m.opts.stats && time.Since(statAt) >= 2*time.Second {
+			el := time.Since(statAt).Seconds()
+			m.logf("[stat] 渲染 %.1f fps（上限 %d），scale %.2fms，编码 %.2fms，写 %.2fms，单帧 %.1f KB（含控制序列）\n",
+				float64(rendered)/el, m.opts.fps,
+				float64(scaleSum.Microseconds())/1000/float64(max(1, rendered)),
+				float64(encodeSum.Microseconds())/1000/float64(max(1, rendered)),
+				float64(writeSum.Microseconds())/1000/float64(max(1, rendered)),
+				float64(wireBytes)/1024/float64(max(1, rendered)))
+			statAt, rendered, scaleSum, encodeSum, writeSum, wireBytes = time.Now(), 0, 0, 0, 0, 0
+		}
 
 		hdr, err := m.src.Header()
 		if err != nil {
@@ -458,11 +470,13 @@ func (m *mirror) run() error {
 		}
 		scaleSum += time.Since(sc0)
 
+		// -dump 是一次性动作：成功才报路径，失败也只报失败，不谎报"已写出"
 		if m.opts.dump != "" {
 			if err := dumpScaled(m.opts.dump, m.img); err != nil {
 				m.logf("写 PNG 失败：%v\n", err)
+			} else {
+				m.logf("已写出 %s（%dx%d）\n", m.opts.dump, m.img.W, m.img.H)
 			}
-			m.logf("已写出 %s（%dx%d）\n", m.opts.dump, m.img.W, m.img.H)
 			m.opts.dump = ""
 		}
 		if err := m.kw.Draw(m.img, m.acol, m.arow, m.imgCols, m.imgRows); err != nil {
@@ -470,7 +484,7 @@ func (m *mirror) run() error {
 		}
 		encodeSum += m.kw.LastEncode
 		writeSum += m.kw.LastWrite
-		wireBytes += len(m.kw.b64)
+		wireBytes += m.kw.LastBytes
 		m.frame++
 		rendered++
 
@@ -481,16 +495,6 @@ func (m *mirror) run() error {
 			next = time.Now()
 		}
 
-		if m.opts.stats && time.Since(statAt) >= 2*time.Second {
-			el := time.Since(statAt).Seconds()
-			m.logf("[stat] 渲染 %.1f fps（上限 %d），scale %.2fms，编码 %.2fms，写 %.2fms，单帧 %.1f KB\n",
-				float64(rendered)/el, m.opts.fps,
-				float64(scaleSum.Microseconds())/1000/float64(max(1, rendered)),
-				float64(encodeSum.Microseconds())/1000/float64(max(1, rendered)),
-				float64(writeSum.Microseconds())/1000/float64(max(1, rendered)),
-				float64(wireBytes)/1024/float64(max(1, rendered)))
-			statAt, rendered, scaleSum, encodeSum, writeSum, wireBytes = time.Now(), 0, 0, 0, 0, 0
-		}
 	}
 }
 

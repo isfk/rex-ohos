@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # 代码里有 //go:build darwin（POSIX 共享内存、termios、Kitty 终端相关），
+    # Linux runner 上所有文件都会被构建约束排除，只能跑 macOS。
+    runs-on: macos-latest
+
+    steps:
+      # action 钉住 commit SHA 而不是浮动 tag：tag 可以被移动，
+      # 供应链攻击下等于把执行权交给别人。
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # 不把 GITHUB_TOKEN 留在 .git/config 里，后续步骤用不到推送权限
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未格式化："
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # -race 是重点：这个项目的核心难点就是渲染线程与输入线程的并发，
+      # 不加 -race 的测试跑过不代表没有竞态。
+      - name: go test (race)
+        run: go test -race ./...
+
+      - name: build
+        run: go build -o rex-ohos .
+
+      - name: 冒烟检查（子命令可用且不 panic）
+        run: |
+          ./rex-ohos version
+          # 无设备时应给出明确错误（非零退出码），而不是 panic
+          if ./rex-ohos shot; then
+            echo "没有设备却报成功，检查 shot 的失败路径"
+            exit 1
+          fi

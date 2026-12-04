@@ -27,6 +27,21 @@ func cmdTestKitty(args []string) int {
 	pattern := fs.String("pattern", "quads", "图案：quads|gradient|bars")
 	_ = fs.Parse(args)
 
+	// 先校验再进 raw 模式：负尺寸会在 newImage 里直接 panic，
+	// 巨大的尺寸也会一次吃掉几百 MB。
+	if *width <= 0 || *height <= 0 {
+		fmt.Fprintf(os.Stderr, "❌ 宽高必须为正：%dx%d\n", *width, *height)
+		return 1
+	}
+	if bytes := int64(*width) * int64(*height) * 4; bytes > 64<<20 {
+		fmt.Fprintf(os.Stderr, "❌ 尺寸太大：%dx%d = %d 字节（上限 64MiB）\n", *width, *height, bytes)
+		return 1
+	}
+	if *format != 24 && *format != 32 {
+		fmt.Fprintf(os.Stderr, "❌ -fmt 只能是 24 或 32，收到 %d\n", *format)
+		return 1
+	}
+
 	raw, err := enterRawMode(int(os.Stdin.Fd()))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "无法切 raw：%v\n", err)

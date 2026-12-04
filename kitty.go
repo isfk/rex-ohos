@@ -35,6 +35,7 @@ type KittyWriter struct {
 	// 分段计时，给性能统计用
 	LastEncode time.Duration
 	LastWrite  time.Duration
+	LastBytes  int // 上一次实际写出的字节数（含 APC 控制序列）
 }
 
 func NewKittyWriter(w io.Writer) *KittyWriter {
@@ -107,6 +108,7 @@ func (k *KittyWriter) Draw(img *Image, acol, arow, cols, rows int) error {
 	wr0 := time.Now()
 	_, err := k.w.Write(k.out)
 	k.LastWrite = time.Since(wr0)
+	k.LastBytes = len(k.out)
 	return err
 }
 
